@@ -27,6 +27,7 @@ Streamlit app · Jira Cloud REST API
 """
  
 import os
+import calendar
 import statistics
 from datetime import datetime, timedelta, timezone
 
@@ -324,7 +325,13 @@ def get_ym(i):
 def label_ym(ym):
     y, m = ym.split("-")
     return datetime(int(y), int(m), 1).strftime("%b %y")
- 
+
+def shift_ym(ym, back):
+    """Return the 'YYYY-MM' that is `back` calendar months before `ym`."""
+    y, m = map(int, ym.split("-"))
+    idx = y * 12 + (m - 1) - back
+    return f"{idx // 12}-{idx % 12 + 1:02d}"
+
 def pct(n, t):        return round(n * 100 / t) if t else 0
 def ret_color(r):     return C_GREEN if r >= 80 else C_PURPLE_MAIN if r >= 60 else C_MAGENTA
  
@@ -761,6 +768,17 @@ with col_v:
             yaxis="y2", connectgaps=True,
             hovertemplate="<b>%{x}</b><br>Retention: %{y}%<extra></extra>",
         ),
+        go.Scatter(
+            name="Total tickets", x=m_labels,
+            y=[mb[m]["retained"] + mb[m]["escalated"] + mb[m]["open"] for m in months],
+            mode="lines+markers+text",
+            line=dict(color=C_PURPLE_DARK, width=2.5),
+            marker=dict(size=7, color=C_PURPLE_DARK, line=dict(color="white", width=1.5)),
+            text=[mb[m]["retained"] + mb[m]["escalated"] + mb[m]["open"] for m in months],
+            textposition="top center",
+            textfont=dict(size=10, color=C_PURPLE_DARK),
+            hovertemplate="<b>%{x}</b><br>Total: %{y}<extra></extra>",
+        ),
     ])
     fig.update_layout(
         title=dict(text="Monthly Ticket Volume", font=dict(size=13, color=C_PURPLE_DARK)),
@@ -878,6 +896,30 @@ def render_hbar_pair(sec_title, sec_sub, items_vol, items_rate, click_key=None):
         st.plotly_chart(fig, use_container_width=True)
  
  
+# ─────────────────────────────────────────────────────────────────────────────
+# Team charts  (tribe-level roll-up: Volume × Retention)
+# ─────────────────────────────────────────────────────────────────────────────
+team_map = {}
+for i in filtered:
+    tm = get_team(i)
+    if tm not in team_map: team_map[tm] = dict(retained=0, escalated=0)
+    if is_retained(i): team_map[tm]["retained"] += 1
+    else:              team_map[tm]["escalated"] += 1
+
+top_teams     = sorted(
+    [{"name": k, **v, "total": v["retained"] + v["escalated"]} for k, v in team_map.items()],
+    key=lambda x: x["total"], reverse=True,
+)[:10]
+teams_by_rate = sorted(top_teams, key=lambda s: pct(s["retained"], s["total"]))
+
+render_hbar_pair(
+    "Retention & Volume by Team",
+    f"{len(top_teams)} of {len(team_map)} teams",
+    list(reversed(top_teams)),
+    teams_by_rate,
+)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Squad charts
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1061,3 +1103,184 @@ if ticket_rows:
     )
 else:
     st.info("No tickets match the current filters.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Monthly Report Generator  →  one branded .pptx per squad (opens in Google Slides)
+# report.py owns the Wellhub brand palette (60-30-10), so no palette is passed.
+# ─────────────────────────────────────────────────────────────────────────────
+def build_decks_data(all_issues, report_ym, months_all, generated_label,
+                     group_by="squad", only_entities=None):
+    """Compute per-entity report payloads for report.build_decks_zip().
+
+    `group_by` is "squad" (customfield_15420) or "team" (the tribe prefix of the
+    squad, e.g. DOTS-Salesforce SMB → DOTS). A Team deck rolls up all its squads.
+
+    Metrics mirror the dashboard: KPI/retention use is_retained (open + done),
+    the monthly trend uses mutually-exclusive open/retained/escalated buckets,
+    and resolution/aging use full elapsed time since ticket creation.
+    """
+    if group_by == "team":
+        group_of, scope = get_team, "Team"
+    elif group_by == "all":
+        group_of, scope = (lambda i: "All Areas"), "All areas"
+    else:
+        group_of, scope = get_squad, "Squad"
+    month_issues = [i for i in all_issues if get_ym(i) == report_ym]
+    now = datetime.now(timezone.utc)
+    entities = sorted({group_of(i) for i in month_issues})
+    if only_entities is not None:
+        entities = [e for e in entities if e in only_entities]
+
+    # Exactly the last 3 calendar months ending at the report month (0-filled
+    # for any month without tickets), so the trend is always 3 consecutive bars.
+    trend_months = [shift_ym(report_ym, k) for k in (2, 1, 0)]
+
+    # Org-wide month breakdowns (identical across decks) — context slides.
+    def _breakdown(fn, top=None):
+        m = {}
+        for i in month_issues:
+            d = m.setdefault(fn(i), {"name": fn(i), "retained": 0, "escalated": 0})
+            if is_retained(i): d["retained"] += 1
+            else:              d["escalated"] += 1
+        rows = sorted(({**v, "total": v["retained"] + v["escalated"]} for v in m.values()),
+                      key=lambda x: -x["total"])
+        return rows[:top] if top else rows
+    team_breakdown  = _breakdown(get_team)
+    squad_breakdown = _breakdown(get_squad, top=8)
+
+    decks = []
+    for ent in entities:
+        ent_m = [i for i in month_issues if group_of(i) == ent]
+        total     = len(ent_m)
+        retained  = sum(1 for i in ent_m if is_retained(i))
+        open_cnt  = sum(1 for i in ent_m if not is_done(i))
+
+        res_hours = [
+            h for i in ent_m
+            if (h := hours_between(i["fields"].get("created"), i["fields"].get("resolutiondate"))) is not None
+        ]
+        open_aged = [
+            ((now - c).total_seconds() / 3600, i)
+            for i in ent_m if not is_done(i)
+            if (c := parse_dt(i["fields"].get("created"))) is not None
+        ]
+        oldest_age, oldest_issue = max(open_aged, key=lambda x: x[0]) if open_aged else (None, None)
+
+        tag_map = {}
+        for i in ent_m:
+            t = get_issue_tag(i)
+            d = tag_map.setdefault(t, {"name": t, "retained": 0, "escalated": 0})
+            if is_retained(i): d["retained"] += 1
+            else:              d["escalated"] += 1
+        top_tags = sorted(
+            ({**v, "total": v["retained"] + v["escalated"]} for v in tag_map.values()),
+            key=lambda x: -x["total"],
+        )[:8]
+
+        ent_all = [i for i in all_issues if group_of(i) == ent]
+        trend = []
+        for ym in trend_months:
+            r = e = o = 0
+            for i in ent_all:
+                if get_ym(i) != ym:      continue
+                if not is_done(i):       o += 1
+                elif is_retained(i):     r += 1
+                else:                    e += 1
+            trend.append({"month": label_ym(ym), "retained": r, "escalated": e, "open": o})
+
+        decks.append({
+            "squad":       ent,
+            "scope":       scope,
+            "month_label": label_ym(report_ym),
+            "generated":   generated_label,
+            "kpis": {
+                "total": total, "retained": retained, "escalated": total - retained,
+                "retention_rate": pct(retained, total),
+                "open": open_cnt, "done": total - open_cnt,
+            },
+            "aging": {
+                "avg_res":  fmt_hours(statistics.mean(res_hours))   if res_hours else "—",
+                "med_res":  fmt_hours(statistics.median(res_hours)) if res_hours else "—",
+                "avg_age":  fmt_hours(statistics.mean([h for h, _ in open_aged])) if open_aged else "—",
+                "oldest_age": fmt_hours(oldest_age) if oldest_age is not None else "—",
+                "oldest_key": oldest_issue["key"] if oldest_issue else "",
+                "resolved_n": len(res_hours), "open_n": open_cnt,
+            },
+            "top_tags":  top_tags,
+            "trend":     trend,
+            "by_team":   team_breakdown,
+            "by_squad":  squad_breakdown,
+        })
+    return decks
+
+
+section("Monthly Report Generator", "branded .pptx per squad/team, or one full report across all areas", color=C_GREEN)
+
+if not months_avail:
+    st.info("No months available in the current date range.")
+else:
+    month_opts = list(reversed(months_avail))  # latest first
+    rc0, rc1, rc2 = st.columns([1.3, 1, 2])
+    with rc0:
+        group_choice = st.radio("Group by", ["Squad", "Team", "All Data"], horizontal=True, key=f"rep_grp_{fk}")
+    with rc1:
+        rep_label = st.selectbox("Report month", [label_ym(m) for m in month_opts], key=f"rep_mo_{fk}")
+    report_ym = next((m for m in month_opts if label_ym(m) == rep_label), month_opts[0])
+
+    gmode = {"Squad": "squad", "Team": "team", "All Data": "all"}[group_choice]
+    if gmode == "all":
+        chosen = None  # one combined deck across everything
+        with rc2:
+            st.markdown('<div style="height:28px"></div>', unsafe_allow_html=True)
+            st.caption("📦 One combined deck covering **all areas** — every squad and team aggregated.")
+    else:
+        group_of = get_team if gmode == "team" else get_squad
+        entity_opts = sorted({group_of(i) for i in issues if get_ym(i) == report_ym})
+        with rc2:
+            chosen = st.multiselect(f"{group_choice}s to include", entity_opts, default=entity_opts, key=f"rep_ent_{group_choice}_{fk}")
+
+    st.caption(
+        "ℹ️ The report loads its own data: the full report month plus the two "
+        "prior months (for the trend) — independent of the sidebar date range."
+    )
+
+    btn_label = "Generate full report" if gmode == "all" else f"Generate {group_choice.lower()} decks"
+    if st.button(f"🛠️  {btn_label}", type="primary"):
+        if gmode != "all" and not chosen:
+            st.warning(f"Pick at least one {group_choice.lower()}.")
+        else:
+            with st.spinner("Building report…"):
+                try:
+                    import report
+                    # Fetch a dedicated window: report month + 2 prior months, so
+                    # the monthly data is complete and the trend always has 3 months.
+                    ry, rm = map(int, report_ym.split("-"))
+                    start_ym = shift_ym(report_ym, 2)
+                    from_date = f"{start_ym}-01"
+                    to_date   = f"{report_ym}-{calendar.monthrange(ry, rm)[1]:02d}"
+                    report_issues = fetch_all_issues(from_date, to_date, email, token)
+                    decks = build_decks_data(
+                        report_issues, report_ym, months_avail, datetime.now().strftime("%d %b %Y"),
+                        group_by=gmode, only_entities=(set(chosen) if chosen else None),
+                    )
+                    st.session_state.report_zip = report.build_decks_zip(decks)
+                    st.session_state.report_zip_name = (
+                        f"N2_full_report_{report_ym}.zip" if gmode == "all"
+                        else f"N2_{gmode}_reports_{report_ym}.zip")
+                    st.session_state.report_zip_count = len(decks)
+                except ImportError:
+                    st.session_state.report_zip = None
+                    st.error("`python-pptx` isn't installed. Run `pip install python-pptx` (it's in requirements.txt).")
+                except requests.HTTPError as e:
+                    st.session_state.report_zip = None
+                    st.error(f"Jira API error while loading report data: {e}")
+
+    if st.session_state.get("report_zip"):
+        st.success(f"✓ {st.session_state.get('report_zip_count', 0)} deck(s) ready — 7 slides each.")
+        st.download_button(
+            "⬇️  Download reports (ZIP)",
+            data=st.session_state.report_zip,
+            file_name=st.session_state.get("report_zip_name", "N2_squad_reports.zip"),
+            mime="application/zip",
+        )
