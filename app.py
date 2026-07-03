@@ -27,16 +27,16 @@ Streamlit app · Jira Cloud REST API
 """
  
 import os
-from datetime import datetime, timedelta
- 
+import statistics
+from datetime import datetime, timedelta, timezone
+
 import urllib3
 import requests
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
- 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 load_dotenv()
  
 # ─────────────────────────────────────────────────────────────────────────────
@@ -50,7 +50,17 @@ JIRA_FIELDS    = (
     "summary,status,assignee,created,resolutiondate,project,"
     "customfield_10950,customfield_10033,customfield_15420,customfield_17153,priority"
 )
- 
+
+# TLS verification for Jira calls. Defaults to on (secure). Set
+# JIRA_VERIFY_SSL=false in your local .env to bypass it when behind a corporate
+# SSL-inspection proxy that Python doesn't trust ("unable to get local issuer
+# certificate"). The committed default stays secure, so Streamlit Cloud is
+# unaffected. Proper fix: point requests at the corporate CA bundle via
+# REQUESTS_CA_BUNDLE and leave this on.
+VERIFY_SSL = os.getenv("JIRA_VERIFY_SSL", "true").strip().lower() not in ("false", "0", "no", "off")
+if not VERIFY_SSL:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 # Brand palette
 C_GREEN       = "#0C8046"
 C_GREEN_DARK  = "#034036"
@@ -218,7 +228,7 @@ def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
     jql = (
         f"filter = {FILTER_ID}"
         f' AND created >= "{from_date}"'
-        f' AND created <= "{to_date}"'
+        f' AND created <= "{to_date} 23:59"'
         f" ORDER BY created ASC"
     )
     all_issues, next_token = [], None
@@ -236,7 +246,7 @@ def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
             json=body,
             headers={"Accept": "application/json", "Content-Type": "application/json"},
             timeout=30,
-            verify=False,
+            verify=VERIFY_SSL,
         )
         resp.raise_for_status()
         data  = resp.json()
@@ -261,7 +271,22 @@ def get_issue_tag(i):
     tags = i["fields"].get("customfield_17153") or []
     return tags[0].replace("_", " ") if tags else "Unknown"
  
+# Per-run memoization: get_sla() is called many times per ticket across KPIs,
+# charts and table rows. Streamlit re-executes this module on every rerun, so
+# this cache resets each render (no cross-run staleness) while avoiding repeated
+# parsing of the SLA custom field within a single render.
+_sla_cache = {}
+
 def get_sla(i):
+    key = i.get("key")
+    if key is not None and key in _sla_cache:
+        return _sla_cache[key]
+    result = _compute_sla(i)
+    if key is not None:
+        _sla_cache[key] = result
+    return result
+
+def _compute_sla(i):
     sla = i["fields"].get("customfield_10033")
     if not sla:
         return {"available": False}
@@ -289,9 +314,8 @@ def get_sla(i):
     return {"available": False}
  
 def get_ym(i):
-    d = i["fields"].get("created", "")
-    if not d: return ""
-    dt = datetime.fromisoformat(d.replace("Z", "+00:00"))
+    dt = parse_dt(i["fields"].get("created", ""))
+    if not dt: return ""
     return f"{dt.year}-{dt.month:02d}"
  
 def label_ym(ym):
@@ -301,21 +325,76 @@ def label_ym(ym):
 def pct(n, t):        return round(n * 100 / t) if t else 0
 def ret_color(r):     return C_GREEN if r >= 80 else C_PURPLE_MAIN if r >= 60 else C_MAGENTA
  
+def parse_dt(d):
+    """Parse a Jira ISO timestamp into a timezone-aware datetime (or None).
+
+    Jira Cloud returns offsets without a colon (e.g. '...431-0300'), which
+    datetime.fromisoformat() only accepts on Python 3.11+. Normalise to
+    '±HH:MM' so parsing works on 3.9/3.10 too.
+    """
+    if not d: return None
+    d = d.replace("Z", "+00:00")
+    if len(d) >= 5 and d[-5] in "+-" and d[-3] != ":":
+        d = d[:-2] + ":" + d[-2:]
+    return datetime.fromisoformat(d)
+
 def fmt_date(d):
     if not d: return "—"
-    return datetime.fromisoformat(d.replace("Z", "+00:00")).strftime("%d %b %Y")
- 
-def fmt_resolution(created, resolved):
-    if not resolved: return "—"
-    h = (
-        datetime.fromisoformat(resolved.replace("Z", "+00:00"))
-        - datetime.fromisoformat(created.replace("Z", "+00:00"))
-    ).total_seconds() / 3600
+    return parse_dt(d).strftime("%d %b %Y")
+
+def fmt_hours(h):
+    """Render a duration in hours as a compact friendly label."""
+    if h is None: return "—"
     if h < 1:  return "<1h"
     if h < 24: return f"{round(h)}h"
     return f"{h / 24:.1f}d"
- 
- 
+
+def hours_between(created, resolved):
+    """Elapsed hours between two Jira timestamps, or None if either is missing."""
+    c, r = parse_dt(created), parse_dt(resolved)
+    if not c or not r: return None
+    return (r - c).total_seconds() / 3600
+
+def fmt_resolution(created, resolved):
+    return fmt_hours(hours_between(created, resolved))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cross-filtering: turn a chart click into a sidebar filter selection
+# ─────────────────────────────────────────────────────────────────────────────
+def clicked_label(chart_key, axis):
+    """Return the category label of the first selected point on a chart, or None.
+
+    `axis` is "y" for horizontal bars (category on the y-axis) and "x" for
+    vertical bars. Reads the persisted selection state that st.plotly_chart
+    stores under its key when on_select="rerun".
+    """
+    sel = st.session_state.get(chart_key)
+    if not sel:
+        return None
+    try:
+        points = sel["selection"]["points"]
+    except (KeyError, TypeError):
+        points = getattr(getattr(sel, "selection", None), "points", None) or []
+    if not points:
+        return None
+    p = points[0]
+    return p.get(axis) if isinstance(p, dict) else getattr(p, axis, None)
+
+def sync_click_to_filter(chart_key, filter_key, axis):
+    """Push a new chart click into the matching sidebar selectbox's state.
+
+    Must run BEFORE the selectbox widget is instantiated. Deduplicates via a
+    stored signature so each click is applied once — leaving the user free to
+    override via the sidebar afterwards.
+    """
+    label = clicked_label(chart_key, axis)
+    applied_key = f"{chart_key}__applied"
+    if label is not None and label != st.session_state.get(applied_key):
+        st.session_state[filter_key] = label
+        st.session_state[applied_key] = label
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Chart defaults
 # ─────────────────────────────────────────────────────────────────────────────
@@ -416,21 +495,36 @@ with st.sidebar:
     if "fk" not in st.session_state:
         st.session_state.fk = 0
     fk = st.session_state.fk
- 
+
+    # Cross-filtering: fold any click from the previous run into the sidebar
+    # filters BEFORE the multiselects below are created, so a click on a chart
+    # re-filters the whole dashboard and the matching widget reflects it.
+    # multiselect state is a list, so we wrap the clicked label in one.
+    def sync_click_to_multiselect(chart_key, filter_key, axis):
+        label = clicked_label(chart_key, axis)
+        applied_key = f"{chart_key}__applied"
+        if label is not None and label != st.session_state.get(applied_key):
+            st.session_state[filter_key] = [label]
+            st.session_state[applied_key] = label
+
+    sync_click_to_multiselect(f"cf_squad_{fk}", f"sq_{fk}",  "y")
+    sync_click_to_multiselect(f"cf_tag_{fk}",   f"tag_{fk}", "y")
+    sync_click_to_multiselect(f"cf_month_{fk}", f"mo_{fk}",  "x")
+
     st.markdown(f'<div style="font-size:11px;font-weight:700;color:{C_PURPLE_MID};text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Filters</div>', unsafe_allow_html=True)
  
     projects = sorted({(i["fields"].get("project") or {}).get("name", "Unknown") for i in issues})
-    proj_sel = st.selectbox("Project",   ["All Projects"] + projects,                      key=f"proj_{fk}")
- 
+    proj_sel = st.multiselect("Project",   projects,     key=f"proj_{fk}", placeholder="All Projects")
+
     squads   = sorted({get_squad(i) for i in issues})
-    sq_sel   = st.selectbox("Squad",     ["All Squads"]   + squads,                        key=f"sq_{fk}")
- 
+    sq_sel   = st.multiselect("Squad",     squads,       key=f"sq_{fk}",   placeholder="All Squads")
+
     tags     = sorted({get_issue_tag(i) for i in issues})
-    tag_sel  = st.selectbox("Issue Tag", ["All Tags"]     + tags,                          key=f"tag_{fk}")
- 
+    tag_sel  = st.multiselect("Issue Tag", tags,         key=f"tag_{fk}",  placeholder="All Tags")
+
     months_avail = sorted({get_ym(i) for i in issues if get_ym(i)})
     month_labels = [label_ym(m) for m in months_avail]
-    mo_sel   = st.selectbox("Month",     ["All Months"]   + month_labels,                  key=f"mo_{fk}")
+    mo_sel   = st.multiselect("Month",     month_labels, key=f"mo_{fk}",   placeholder="All Months")
  
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("✕  Clear all filters", type="secondary", use_container_width=True):
@@ -448,19 +542,14 @@ with st.sidebar:
 # Apply filters
 # ─────────────────────────────────────────────────────────────────────────────
 filtered = issues[:]
-if proj_sel != "All Projects": filtered = [i for i in filtered if (i["fields"].get("project") or {}).get("name") == proj_sel]
-if sq_sel   != "All Squads":   filtered = [i for i in filtered if get_squad(i) == sq_sel]
-if tag_sel  != "All Tags":     filtered = [i for i in filtered if get_issue_tag(i) == tag_sel]
-if mo_sel   != "All Months":
-    sel_ym = next((m for m in months_avail if label_ym(m) == mo_sel), None)
-    if sel_ym: filtered = [i for i in filtered if get_ym(i) == sel_ym]
- 
-active_filters = [f for f in [
-    proj_sel if proj_sel != "All Projects" else None,
-    sq_sel   if sq_sel   != "All Squads"   else None,
-    tag_sel  if tag_sel  != "All Tags"     else None,
-    mo_sel   if mo_sel   != "All Months"   else None,
-] if f]
+if proj_sel: filtered = [i for i in filtered if (i["fields"].get("project") or {}).get("name") in proj_sel]
+if sq_sel:   filtered = [i for i in filtered if get_squad(i) in sq_sel]
+if tag_sel:  filtered = [i for i in filtered if get_issue_tag(i) in tag_sel]
+if mo_sel:
+    sel_yms = {m for m in months_avail if label_ym(m) in mo_sel}
+    if sel_yms: filtered = [i for i in filtered if get_ym(i) in sel_yms]
+
+active_filters = proj_sel + sq_sel + tag_sel + mo_sel
  
  
 # ─────────────────────────────────────────────────────────────────────────────
@@ -477,7 +566,25 @@ sla_issues   = [i for i in filtered if get_sla(i)["available"]]
 sla_breached = sum(1 for i in sla_issues if get_sla(i)["breached"])
 sla_ok       = len(sla_issues) - sla_breached
 sla_rate     = pct(sla_ok, len(sla_issues)) if sla_issues else None
- 
+
+# Resolution speed (done tickets) & backlog aging (open tickets)
+res_hours = [
+    h for i in filtered
+    if (h := hours_between(i["fields"].get("created"), i["fields"].get("resolutiondate"))) is not None
+]
+avg_res = statistics.mean(res_hours)   if res_hours else None
+med_res = statistics.median(res_hours) if res_hours else None
+
+now = datetime.now(timezone.utc)
+open_aged = [
+    ((now - c).total_seconds() / 3600, i)
+    for i in filtered if not is_done(i)
+    if (c := parse_dt(i["fields"].get("created"))) is not None
+]
+open_ages = [h for h, _ in open_aged]
+avg_age   = statistics.mean(open_ages) if open_ages else None
+oldest_age, oldest_issue = max(open_aged, key=lambda x: x[0]) if open_aged else (None, None)
+
 rc      = ret_color(ret_rate)
 sc      = ret_color(sla_rate) if sla_rate is not None else "#97a0af"
 sla_val = f"{sla_rate}%" if sla_rate is not None else "—"
@@ -537,12 +644,43 @@ cards = [
     ("⬆️", str(escalated),"Escalated (L3)",  "passed to N3",     C_MAGENTA,     None),
     ("📊", f"{ret_rate}%","Retention Rate",  "",                 rc,            ret_rate),
     ("🔵", str(open_cnt), "Open",            f"{done_cnt} done", C_PURPLE_MAIN, None),
-    ("⏱️", sla_val,       "SLA Compliance",  sla_sub,            sc,            sla_rate),
+    ("⏱️", sla_val,       "Resolution SLA",  sla_sub,            sc,            sla_rate),
 ]
 for col, (icon, val, label, sub, color, bar) in zip(cols, cards):
     with col:
         st.markdown(kpi_card(icon, val, label, sub, color, bar), unsafe_allow_html=True)
- 
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# Second row — resolution speed & backlog aging
+section(
+    "Resolution Speed & Backlog Aging",
+    "full elapsed time since ticket creation (wall-clock — not SLA business hours)",
+    color=C_GREEN,
+)
+res_color = ret_color(pct(sum(1 for h in res_hours if h <= 40), len(res_hours))) if res_hours else "#97a0af"
+
+# Oldest open ticket — show its key as a clickable Jira link so it's identifiable
+if oldest_issue:
+    ok = oldest_issue["key"]
+    oldest_sub = (
+        f'<a href="https://gympass.atlassian.net/browse/{ok}" target="_blank" '
+        f'style="color:{C_MAGENTA};font-weight:700;text-decoration:none">{ok}</a> · since creation'
+    )
+else:
+    oldest_sub = "—"
+
+cols2  = st.columns(6)
+cards2 = [
+    ("⚡", fmt_hours(avg_res),    "Avg Resolution",    f"{len(res_hours)} resolved · since creation", res_color,     None),
+    ("📐", fmt_hours(med_res),    "Median Resolution", "typical ticket · since creation",             C_PURPLE_MAIN, None),
+    ("⏳", fmt_hours(avg_age),    "Avg Open Age",      f"{open_cnt} open · since creation",           C_PURPLE_MID,  None),
+    ("🔺", fmt_hours(oldest_age), "Oldest Open",       oldest_sub,                                    C_MAGENTA,     None),
+]
+for col, (icon, val, label, sub, color, bar) in zip(cols2, cards2):
+    with col:
+        st.markdown(kpi_card(icon, val, label, sub, color, bar), unsafe_allow_html=True)
+
 st.markdown("<br>", unsafe_allow_html=True)
  
  
@@ -627,13 +765,14 @@ with col_v:
                     title=dict(text="Retention %", font=dict(color=C_PURPLE_MAIN))),
         **chart_layout(),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, on_select="rerun",
+                    selection_mode="points", key=f"cf_month_{fk}")
  
  
 # ─────────────────────────────────────────────────────────────────────────────
 # Row 2 — SLA
 # ─────────────────────────────────────────────────────────────────────────────
-section("SLA Performance", color=C_GREEN)
+section("Resolution SLA Performance", color=C_GREEN)
 col_sd, col_sm = st.columns([1, 2])
  
 with col_sd:
@@ -652,7 +791,7 @@ with col_sd:
             x=0.5, y=0.5, showarrow=False,
             font=dict(size=16, color=sc), align="center",
         )
-        fig.update_layout(title=dict(text="SLA Compliance", font=dict(size=13, color=C_PURPLE_DARK)), height=290, **chart_layout(margin=dict(l=12, r=12, t=40, b=12)))
+        fig.update_layout(title=dict(text="Resolution SLA Compliance", font=dict(size=13, color=C_PURPLE_DARK)), height=290, **chart_layout(margin=dict(l=12, r=12, t=40, b=12)))
         st.plotly_chart(fig, use_container_width=True)
     else:
         st.info("No SLA data available for this period.")
@@ -665,7 +804,7 @@ with col_sm:
                marker=dict(color=C_MAGENTA, line=dict(width=0)), offsetgroup=0),
     ])
     fig.update_layout(
-        title=dict(text="SLA Breaches by Month", font=dict(size=13, color=C_PURPLE_DARK)),
+        title=dict(text="Resolution SLA Breaches by Month", font=dict(size=13, color=C_PURPLE_DARK)),
         barmode="stack", height=290,
         **chart_layout(),
     )
@@ -675,7 +814,7 @@ with col_sm:
 # ─────────────────────────────────────────────────────────────────────────────
 # Helper: paired horizontal bar charts
 # ─────────────────────────────────────────────────────────────────────────────
-def render_hbar_pair(sec_title, sec_sub, items_vol, items_rate):
+def render_hbar_pair(sec_title, sec_sub, items_vol, items_rate, click_key=None):
     section(sec_title, sec_sub, color=C_MAGENTA)
     col_vol, col_rate = st.columns(2)
     bar_h = max(260, len(items_vol) * 44)
@@ -702,8 +841,13 @@ def render_hbar_pair(sec_title, sec_sub, items_vol, items_rate):
             yaxis=dict(showgrid=False, tickfont=dict(size=11)),
             **chart_layout(),
         )
-        st.plotly_chart(fig, use_container_width=True)
- 
+        if click_key:
+            st.plotly_chart(fig, use_container_width=True, on_select="rerun",
+                            selection_mode="points", key=click_key)
+            st.caption("💡 Click a bar to filter the dashboard")
+        else:
+            st.plotly_chart(fig, use_container_width=True)
+
     with col_rate:
         st.markdown('<div class="chart-cap">Retention Rate %</div>', unsafe_allow_html=True)
         rates = [pct(s["retained"], s["total"]) for s in items_rate]
@@ -748,6 +892,7 @@ render_hbar_pair(
     f"top {len(top_squads)} of {len(squad_map)}",
     list(reversed(top_squads)),
     squads_by_rate,
+    click_key=f"cf_squad_{fk}",
 )
  
  
@@ -772,6 +917,7 @@ render_hbar_pair(
     f"top {len(top_tags)} of {len(issue_map)}",
     list(reversed(top_tags)),
     tags_by_rate,
+    click_key=f"cf_tag_{fk}",
 )
  
  
@@ -863,7 +1009,7 @@ def fmt_sla_due(sla_info):
     if not bt:
         return "—"
     try:
-        dt = datetime.fromisoformat(bt.replace("Z", "+00:00"))
+        dt = parse_dt(bt)
         label = dt.strftime("%d %b %Y %H:%M")
         return f"⚠ {label}" if sla_info.get("breached") else label
     except Exception:
