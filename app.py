@@ -266,6 +266,9 @@ def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
 def is_retained(i):  return (i["fields"].get("customfield_10950") or {}).get("value", "") == RETAINED_SQUAD
 def get_squad(i):    return (i["fields"].get("customfield_15420") or {}).get("value", "Unknown")
 def is_done(i):      return (i["fields"].get("status") or {}).get("statusCategory", {}).get("key") == "done"
+def get_team(i):
+    squad = get_squad(i)
+    return squad.split("-")[0].strip() if squad != "Unknown" else "Unknown"
  
 def get_issue_tag(i):
     tags = i["fields"].get("customfield_17153") or []
@@ -516,6 +519,9 @@ with st.sidebar:
     projects = sorted({(i["fields"].get("project") or {}).get("name", "Unknown") for i in issues})
     proj_sel = st.multiselect("Project",   projects,     key=f"proj_{fk}", placeholder="All Projects")
 
+    teams    = sorted({get_team(i) for i in issues})
+    team_sel = st.multiselect("Team",      teams,        key=f"team_{fk}", placeholder="All Teams")
+
     squads   = sorted({get_squad(i) for i in issues})
     sq_sel   = st.multiselect("Squad",     squads,       key=f"sq_{fk}",   placeholder="All Squads")
 
@@ -542,14 +548,15 @@ with st.sidebar:
 # Apply filters
 # ─────────────────────────────────────────────────────────────────────────────
 filtered = issues[:]
-if proj_sel: filtered = [i for i in filtered if (i["fields"].get("project") or {}).get("name") in proj_sel]
-if sq_sel:   filtered = [i for i in filtered if get_squad(i) in sq_sel]
-if tag_sel:  filtered = [i for i in filtered if get_issue_tag(i) in tag_sel]
+if proj_sel:  filtered = [i for i in filtered if (i["fields"].get("project") or {}).get("name") in proj_sel]
+if team_sel:  filtered = [i for i in filtered if get_team(i) in team_sel]
+if sq_sel:    filtered = [i for i in filtered if get_squad(i) in sq_sel]
+if tag_sel:   filtered = [i for i in filtered if get_issue_tag(i) in tag_sel]
 if mo_sel:
     sel_yms = {m for m in months_avail if label_ym(m) in mo_sel}
     if sel_yms: filtered = [i for i in filtered if get_ym(i) in sel_yms]
 
-active_filters = proj_sel + sq_sel + tag_sel + mo_sel
+active_filters = proj_sel + team_sel + sq_sel + tag_sel + mo_sel
  
  
 # ─────────────────────────────────────────────────────────────────────────────
