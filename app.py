@@ -596,7 +596,8 @@ open_aged = [
     if (c := parse_dt(i["fields"].get("created"))) is not None
 ]
 open_ages = [h for h, _ in open_aged]
-avg_age   = statistics.mean(open_ages) if open_ages else None
+avg_age   = statistics.mean(open_ages)   if open_ages else None
+med_age   = statistics.median(open_ages) if open_ages else None
 oldest_age, oldest_issue = max(open_aged, key=lambda x: x[0]) if open_aged else (None, None)
 
 rc      = ret_color(ret_rate)
@@ -689,6 +690,7 @@ cards2 = [
     ("⚡", fmt_hours(avg_res),    "Avg Resolution",    f"{len(res_hours)} resolved · since creation", res_color,     None),
     ("📐", fmt_hours(med_res),    "Median Resolution", "typical ticket · since creation",             C_PURPLE_MAIN, None),
     ("⏳", fmt_hours(avg_age),    "Avg Open Age",      f"{open_cnt} open · since creation",           C_PURPLE_MID,  None),
+    ("📐", fmt_hours(med_age),    "Median Open Age",   "typical open ticket · since creation",        C_PURPLE_MAIN, None),
     ("🔺", fmt_hours(oldest_age), "Oldest Open",       oldest_sub,                                    C_MAGENTA,     None),
 ]
 for col, (icon, val, label, sub, color, bar) in zip(cols2, cards2):
