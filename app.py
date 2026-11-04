@@ -1138,22 +1138,29 @@ def build_decks_data(all_issues, report_ym, months_all, generated_label,
     # for any month without tickets), so the trend is always 3 consecutive bars.
     trend_months = [shift_ym(report_ym, k) for k in (2, 1, 0)]
 
-    # Org-wide month breakdowns (identical across decks) — context slides.
-    def _breakdown(fn, top=None):
+    # Month breakdowns for the context slides (BY TEAM / BY SQUAD). Scoped per
+    # deck: a Team or Squad deck only shows its own team, never other teams'
+    # squads. The "All Data" deck stays org-wide.
+    def _breakdown(fn, top=None, scope_issues=None):
         m = {}
-        for i in month_issues:
+        for i in (month_issues if scope_issues is None else scope_issues):
             d = m.setdefault(fn(i), {"name": fn(i), "retained": 0, "escalated": 0})
             if is_retained(i): d["retained"] += 1
             else:              d["escalated"] += 1
         rows = sorted(({**v, "total": v["retained"] + v["escalated"]} for v in m.values()),
                       key=lambda x: -x["total"])
         return rows[:top] if top else rows
-    team_breakdown  = _breakdown(get_team)
-    squad_breakdown = _breakdown(get_squad, top=8)
 
     decks = []
     for ent in entities:
         ent_m = [i for i in month_issues if group_of(i) == ent]
+        if group_by == "all":
+            scope_m = month_issues
+        else:
+            ent_teams = {get_team(i) for i in ent_m}
+            scope_m = [i for i in month_issues if get_team(i) in ent_teams]
+        team_breakdown  = _breakdown(get_team, scope_issues=scope_m)
+        squad_breakdown = _breakdown(get_squad, top=8, scope_issues=scope_m)
         total     = len(ent_m)
         retained  = sum(1 for i in ent_m if is_retained(i))
         open_cnt  = sum(1 for i in ent_m if not is_done(i))
