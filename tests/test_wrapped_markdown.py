@@ -49,6 +49,15 @@ def _people_stats():
     return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
 
 
+def _evil_stats():
+    """Hostile squad/tag names on the Day of Chaos drivers and everywhere else."""
+    issues = [fx.issue(f"E{n}", "2025-04-04T10:00:00.000+0000",
+                       squad="<script>alert(1)</script> *x* _y_ " + "Long-Squad-Name " * 6,
+                       tag="<img src=x onerror=1>\n\nblank line")
+              for n in range(4)]
+    return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -120,7 +129,7 @@ class CommonMarkParsingTests(unittest.TestCase):
 
     def test_every_card_parses_as_raw_html(self):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
-                             ("people", _people_stats())):
+                             ("people", _people_stats()), ("evil", _evil_stats())):
             for idx in range(wrapped.CARD_COUNT):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))

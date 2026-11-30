@@ -167,12 +167,16 @@ class CardHtmlTests(unittest.TestCase):
                                  year=2026, today=date(2026, 6, 15))
         yield "no-sla-no-resolved", compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
 
+    def test_esc_escapes_and_collapses_whitespace(self):
+        self.assertEqual(wrapped._esc("a\n\n  b\r\nc"), "a b c")
+        self.assertEqual(wrapped._esc("<b>&\"'"), "&lt;b&gt;&amp;&quot;&#x27;")
+
     def test_card_count(self):
         self.assertEqual(wrapped.CARD_COUNT, 12)
         self.assertEqual(len(wrapped.CARD_BUILDERS), wrapped.CARD_COUNT)
         order = [b.__name__ for b in wrapped.CARD_BUILDERS]
         self.assertEqual(order[7:11], ["card_squads", "card_escalation_target",
-                                       "card_top_reporter", "card_weekday"])
+                                       "card_top_reporter", "card_chaos"])
         self.assertEqual(order[-1], "card_recap")
 
     def test_every_builder_returns_html_for_every_fixture(self):
@@ -210,7 +214,8 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("DOTS-Alpha", wrapped.render_card(7, s))
         self.assertIn("Robin Fakename", wrapped.render_card(8, s))       # escalation target
         self.assertIn("Ada Testperson", wrapped.render_card(9, s))       # top reporter
-        self.assertIn("Mondays", wrapped.render_card(10, s))
+        self.assertIn("Monday, 3 March", wrapped.render_card(10, s))     # day of chaos
+        self.assertIn("Mondays are your busiest weekday (3 tickets)", wrapped.render_card(10, s))
         self.assertIn("here's to 2026", wrapped.render_card(11, s))
 
     def test_unknown_squad_is_labelled(self):
@@ -229,6 +234,8 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("No resolved tickets", wrapped.card_resolution(s))
         empty = compute([])
         self.assertIn("No tickets yet", wrapped.card_busiest_month(empty))
+        self.assertIn("No tickets yet", wrapped.card_chaos(empty))
+        self.assertNotIn("one ticket every", wrapped.card_total(empty))
         self.assertIn("Nothing to wrap for 2025", wrapped.card_empty(empty))
 
     def test_partial_year_wording(self):
@@ -259,6 +266,160 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("min-height: 70vh", css)
         self.assertEqual(css.count("<style>"), css.count("</style>"))
 
+
+class IntervalTests(unittest.TestCase):
+    """Card 2: 'one ticket every X' from 24/7 elapsed time."""
+
+    def test_format_boundaries(self):
+        f = wrapped.fmt_interval
+        self.assertIsNone(f(None))
+        self.assertIsNone(f(0))
+        self.assertEqual(f(0.001), "minute")            # min 1 minute
+        self.assertEqual(f(1 / 60), "minute")
+        self.assertEqual(f(0.2), "12 minutes")
+        self.assertEqual(f(0.9), "54 minutes")
+        self.assertEqual(f(0.9999), "hour")             # rounds up to an hour, never "60 minutes"
+        self.assertEqual(f(1), "hour")
+        self.assertEqual(f(2), "2 hours")               # ".0" dropped
+        self.assertEqual(f(3.5), "3.5 hours")
+        self.assertEqual(f(23.96), "day")               # 24.0 hours -> days
+        self.assertEqual(f(24), "day")
+        self.assertEqual(f(36), "1.5 days")
+        self.assertEqual(f(48), "2 days")
+        self.assertEqual(f(73 * 24), "73 days")
+
+    def test_completed_year_uses_the_whole_year(self):
+        issues = [fx.issue(f"T{n}", "2025-03-03T10:00:00.000+0000") for n in range(730)]
+        s = compute(issues)                              # 2025: 365 days = 8760 h
+        self.assertEqual(s["period_days"], 365)
+        self.assertAlmostEqual(s["ticket_interval"]["hours"], 12.0)
+        self.assertEqual(s["ticket_interval"]["label"], "12 hours")
+        self.assertIn("one ticket every <b>12 hours</b>", wrapped.card_total(s))
+
+    def test_leap_year_has_366_days(self):
+        s = compute([fx.issue("a", "2024-03-03T10:00:00.000+0000")], year=2024, today=date(2025, 1, 5))
+        self.assertEqual(s["period_days"], 366)
+
+    def test_partial_year_stops_at_today_inclusive(self):
+        issues = [fx.issue(f"T{n}", "2026-01-02T10:00:00.000+0000") for n in range(10)]
+        s = compute(issues, year=2026, today=date(2026, 1, 10))   # Jan 1..10 = 10 days
+        self.assertEqual(s["period_days"], 10)
+        self.assertAlmostEqual(s["ticket_interval"]["hours"], 24.0)
+        self.assertIn("one ticket every <b>day</b>", wrapped.card_total(s))
+
+    def test_minutes_and_fractional_hours_on_the_card(self):
+        busy = [fx.issue(f"T{n}", "2026-01-01T10:00:00.000+0000") for n in range(240)]
+        s = compute(busy, year=2026, today=date(2026, 1, 1))      # 24 h / 240 = 6 min
+        self.assertEqual(s["ticket_interval"]["label"], "6 minutes")
+        s = compute(busy[:7], year=2026, today=date(2026, 1, 1))  # 24 h / 7 = 3.43 h
+        self.assertEqual(s["ticket_interval"]["label"], "3.4 hours")
+
+    def test_no_tickets_has_no_interval_and_the_card_survives(self):
+        s = compute([])
+        self.assertIsNone(s["ticket_interval"]["hours"])
+        self.assertIsNone(s["ticket_interval"]["label"])
+        self.assertNotIn("a month", wrapped.card_total(s))
+        self.assertIn("tickets handled in 2025", wrapped.card_total(s))
+
+    def test_the_old_monthly_wording_is_gone_but_the_stat_is_kept(self):
+        s = compute(fx.sample_issues())
+        self.assertNotIn("a month", wrapped.card_total(s))
+        self.assertAlmostEqual(s["avg_per_month"], 5 / 12)
+        self.assertIn("one ticket every <b>73 days</b>", wrapped.card_total(s))   # 8760 h / 5
+
+
+class DayOfChaosTests(unittest.TestCase):
+    def day(self, issues, **kw):
+        return compute(issues, **kw)["day_of_chaos"]
+
+    def many(self, date_str, n, prefix="D", **kw):
+        return [fx.issue(f"{prefix}{date_str}-{i}", f"{date_str}T10:00:00.000+0000", **kw) for i in range(n)]
+
+    def test_picks_the_single_busiest_calendar_day(self):
+        issues = (self.many("2025-03-14", 4, squad="DOTS-Alpha", tag="Billing_Issue")
+                  + self.many("2025-03-14", 1, squad="DOTS-Alpha", tag="Access_Problem")
+                  + self.many("2025-03-14", 1, squad="Growth-Beta", tag="Billing_Issue", prefix="G")
+                  + self.many("2025-05-01", 3) + self.many("2025-06-01", 2))
+        c = self.day(issues)
+        self.assertEqual(c["date"], "2025-03-14")
+        self.assertEqual(c["label"], "Friday, 14 March")
+        self.assertEqual((c["count"], c["weekday"]), (6, "Friday"))
+        self.assertEqual(c["top_tag"], {"name": "Billing Issue", "count": 5})
+        self.assertEqual(c["top_squad"], {"name": "DOTS-Alpha", "count": 5})
+        self.assertAlmostEqual(c["per_day"], 11 / 365)
+        self.assertAlmostEqual(c["ratio"], 6 / (11 / 365))
+
+    def test_ties_go_to_the_earliest_date_regardless_of_input_order(self):
+        a, b = self.many("2025-09-02", 2), self.many("2025-02-11", 2, prefix="E")
+        self.assertEqual(self.day(a + b)["date"], "2025-02-11")
+        self.assertEqual(self.day(b + a)["date"], "2025-02-11")
+
+    def test_day_uses_the_offset_jira_returns(self):
+        # 23:30 at -03:00 on 2025-03-31 is April 1st in UTC; same convention as the month bucketing.
+        issues = [fx.issue(f"N{n}", "2025-03-31T23:30:00.000-0300") for n in range(2)]
+        self.assertEqual(self.day(issues)["date"], "2025-03-31")
+
+    def test_unknown_tag_and_squad_are_omitted_not_shown(self):
+        c = self.day(self.many("2025-04-04", 3))               # no squad, no tag -> Unknown
+        self.assertIsNone(c["top_tag"])
+        self.assertIsNone(c["top_squad"])
+        out = wrapped.card_chaos(compute(self.many("2025-04-04", 3)))
+        self.assertNotIn("Unknown", out)
+        self.assertNotIn("Top tag", out)
+        self.assertIn("Friday, 4 April", out)
+
+    def test_unknown_never_wins_over_a_known_name(self):
+        issues = self.many("2025-04-04", 3) + self.many("2025-04-04", 1, prefix="K", tag="Real_Tag", squad="Real-Squad")
+        c = self.day(issues)
+        self.assertEqual(c["top_tag"], {"name": "Real Tag", "count": 1})
+        self.assertEqual(c["top_squad"], {"name": "Real-Squad", "count": 1})
+
+    def test_driver_ties_are_alphabetical(self):
+        issues = [fx.issue("a", "2025-04-04T10:00:00.000+0000", squad="Zeta", tag="B_Tag"),
+                  fx.issue("b", "2025-04-04T11:00:00.000+0000", squad="Alpha", tag="A_Tag")]
+        c = self.day(issues)
+        self.assertEqual((c["top_squad"]["name"], c["top_tag"]["name"]), ("Alpha", "A Tag"))
+
+    def test_automation_created_tickets_still_count(self):
+        issues = [fx.issue(f"B{n}", "2025-04-04T10:00:00.000+0000", reporter=wrapped_bot) for n in range(3)]
+        issues += self.many("2025-05-05", 2)
+        self.assertEqual(self.day(issues)["count"], 3)
+
+    def test_ratio_wording(self):
+        self.assertEqual(wrapped._ratio_text(7.84), "7.8 times a normal day")
+        self.assertEqual(wrapped._ratio_text(2.0), "2 times a normal day")
+        self.assertEqual(wrapped._ratio_text(1.0), "a day just like any other")
+        self.assertEqual(wrapped._ratio_text(None), "")
+
+    def test_card_content_and_weekday_insight(self):
+        issues = self.many("2025-03-14", 5, squad="DOTS-Alpha", tag="Billing_Issue") + self.many("2025-03-17", 2)
+        out = wrapped.card_chaos(compute(issues))
+        self.assertIn("Friday, 14 March", out)
+        self.assertIn(">5<", out)                               # hero count
+        self.assertIn("times a normal day", out)
+        self.assertIn("DOTS-Alpha", out)
+        self.assertIn("Billing Issue", out)
+        self.assertIn("Fridays are your busiest weekday (5 tickets)", out)
+
+    def test_empty_year_fallback(self):
+        s = compute([])
+        self.assertIsNone(s["day_of_chaos"])
+        self.assertIn("No tickets yet", wrapped.card_chaos(s))
+
+    def test_driver_names_are_escaped(self):
+        evil = "<script>alert(1)</script>"
+        out = wrapped.card_chaos(compute(self.many("2025-04-04", 2, squad=evil, tag="<img src=x>")))
+        self.assertNotIn("<script>", out)
+        self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", out)
+
+    def test_fixture_sample(self):
+        c = self.day(fx.sample_issues())
+        self.assertEqual((c["date"], c["count"]), ("2025-03-03", 1))   # all days tie at 1 -> earliest
+        self.assertEqual(c["top_tag"], {"name": "Billing Issue", "count": 1})
+
+
+wrapped_bot = fx.BOT
 
 DEFAULT_IGNORED = ("Infra SVC Salesforce Dispatcher",)   # service account, not a person
 DISPATCHER = fx.user("acc-dispatch", "Infra SVC Salesforce Dispatcher")

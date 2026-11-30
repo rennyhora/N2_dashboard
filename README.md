@@ -68,7 +68,19 @@ They'll be prompted to log in with their Google account before accessing the app
 A Spotify-Wrapped-style story of the whole N2 team's year: twelve full-screen cards
 (intro, total tickets, busiest month, retention rate, resolution speed, SLA
 compliance, top issue tag, top squads, who we asked for help the most, who opens
-the most Jira, busiest weekday, and a closing recap).
+the most Jira, Day of Chaos, and a closing recap).
+
+- **Total tickets** shows "one ticket every X", from 24/7 elapsed time: the period
+  is Jan 1 00:00 to the end of the year (a completed year) or to the end of today
+  (a year in progress), divided by the number of tickets. Under an hour it is whole
+  minutes, up to a day it is hours with one decimal, beyond that days with one decimal.
+- **Day of Chaos** is the single calendar day with the most tickets created (by
+  the created date in the offset Jira returns, the same convention as the month
+  counts; ties go to the earliest date). It shows the count, how many times a
+  normal day that is (the average per calendar day elapsed in the period), the top
+  tag and top squad of that day (left out when they are "Unknown"), and a one-line
+  weekday insight. All tickets count, automation-created ones included: it is
+  about load, not people.
 
 The two people cards are defined as follows:
 - **Who we asked for help the most:** the *assignee* of tickets N2 escalated
