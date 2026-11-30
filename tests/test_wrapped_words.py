@@ -68,6 +68,21 @@ class TokenizerTests(unittest.TestCase):
             self.assertIsInstance(ww.tokenize(v), set)
         self.assertEqual(ww.tokenize(None), set())
 
+    def test_possessives_count_as_the_bare_word(self):
+        self.assertEqual(ww.tokenize("customer's refund, Partner\u2019s invoice, users' login"),
+                         {"customer", "refund", "partner", "invoice", "users", "login"})
+        self.assertNotIn("s", ww.tokenize("customer's"))
+        self.assertEqual(ww.tokenize("the dog\u2019S bone"), {"dog", "bone"})          # case-insensitive
+
+    def test_new_portuguese_stop_words(self):
+        self.assertEqual(ww.tokenize("pra pro sobre ate cliente"), {"cliente"})
+
+    def test_name_words_split_on_whitespace_dots_hyphens_and_apostrophes(self):
+        self.assertEqual(ww.name_words(["Ada  Test-Person", "O'Neil J. Fake", "Al Bo"]),
+                         {"ada", "test", "person", "neil", "fake"})                 # parts under 3 chars ignored
+        self.assertEqual(ww.name_words(["Jo\u00e3o Fake"]), {"jo\u00e3o", "joao", "fake"})
+        self.assertEqual(ww.name_words([]), set())
+
     def test_punctuation_splits_words(self):
         self.assertEqual(ww.tokenize("check-in, (refund)/invoice."), {"check", "refund", "invoice"})
 
@@ -134,6 +149,47 @@ class ComputeWordsTests(unittest.TestCase):
         more = fx.word_issues() + [fx.issue(f"Q{n}", "2025-05-05T10:00:00.000+0000", summary="Quentin again")
                                    for n in range(5)]
         self.assertIn("quentin", {x["word"] for x in compute(more)["words"]["top"]})
+
+    def test_a_colleagues_name_never_appears_even_when_it_is_in_many_summaries(self):
+        ada = fx.user("acc-ada", "Ada Testperson")
+        bo = fx.user("acc-bo", "Bo Placeholder-Fakename")
+        named = [fx.issue(f"N{n}", "2025-05-05T10:00:00.000+0000", reporter=ada, assignee=bo,
+                          summary="Escalated to Ada Testperson per Placeholder fakename's request")
+                 for n in range(10)]
+        base = [fx.issue(f"B{n}", "2025-05-06T10:00:00.000+0000", summary=["refund", "invoice", "login"][n % 3])
+                for n in range(30)]
+        s = compute(named + base)
+        shown = {x["word"] for x in s["words"]["top"]}
+        self.assertIn("refund", shown)
+        for part in ("ada", "testperson", "placeholder", "fakename"):
+            self.assertNotIn(part, shown)
+        # without the person data the same words would have surfaced (so the guard is what hides them)
+        anonymous = [fx.issue(f"A{n}", "2025-05-05T10:00:00.000+0000", summary=i["fields"]["summary"])
+                     for n, i in enumerate(named)]
+        self.assertIn("testperson", {x["word"] for x in compute(anonymous + base)["words"]["top"]})
+        for part in ("Ada", "Testperson", "Placeholder", "Fakename"):
+            self.assertNotIn(part, wrapped.card_words(s))
+
+    def test_escalation_and_award_assignees_are_protected_too(self):
+        robin = fx.user("acc-robin", "Robin Fakename")
+        esc = [fx.issue(f"E{n}", "2025-05-05T10:00:00.000+0000", retained=False, assignee=robin,
+                        summary="sent to Robin") for n in range(8)]
+        won = [fx.issue(f"W{n}", "2025-05-05T10:00:00.000+0000", "2025-05-06T10:00:00.000+0000", retained=True,
+                        assignee=fx.user("acc-casey", "Casey Notreal"), summary="resolved by Casey")
+               for n in range(8)]
+        base = [fx.issue(f"B{n}", "2025-05-06T10:00:00.000+0000", summary=["refund", "invoice", "login"][n % 3])
+                for n in range(30)]
+        shown = {x["word"] for x in compute(esc + won + base)["words"]["top"]}
+        self.assertTrue({"robin", "casey"}.isdisjoint(shown))
+        self.assertIn("refund", shown)
+
+    def test_automation_account_names_do_not_hide_real_words(self):
+        # "Salesforce" is in an ignored automation account's name; it is not a person, so the word stays
+        dispatcher = fx.user("acc-d", "Infra SVC Salesforce Dispatcher")
+        issues = [fx.issue(f"S{n}", "2025-05-05T10:00:00.000+0000", reporter=dispatcher, summary="salesforce sync")
+                  for n in range(10)] + [fx.issue(f"X{n}", "2025-05-06T10:00:00.000+0000", summary="other")
+                                         for n in range(30)]
+        self.assertIn("salesforce", {x["word"] for x in compute(issues)["words"]["top"]})
 
     def test_floor_applies_per_year_only_to_tickets_of_the_year(self):
         old = [fx.issue(f"O{n}", "2024-05-05T10:00:00.000+0000", summary="legacy legacy") for n in range(9)]

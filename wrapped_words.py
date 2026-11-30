@@ -12,11 +12,16 @@ repeats a word ten times counts once) and filtered:
     can never surface;
   * boilerplate: words in more than MAX_DOCS_SHARE (40%) of all tickets are
     dropped (templated summaries);
-  * an optional blocklist (wrapped.WORD_BLOCKLIST).
+  * the blocklist (wrapped.WORD_BLOCKLIST) plus, added by compute_wrapped, every word
+    part of the display names of the people in the data (see name_words), so a
+    colleague's own name can never appear in the cloud.
+
+Possessives ("customer's", "customer\u2019s") count as the bare word.
 """
 
 import math
 import re
+import unicodedata
 
 MIN_WORD_LEN = 3
 MAX_WORD_LEN = 24
@@ -29,6 +34,8 @@ MIN_WORDS_TO_SHOW = 8       # fewer survivors than this: the card is skipped
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _EMAIL = re.compile(r"\S+@\S+\.\S+")
 _JIRA_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
+_POSSESSIVE = re.compile(r"['\u2019]s\b", re.IGNORECASE)
+_NAME_SPLIT = re.compile(r"[\s.\-'\u2019]+")
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 
 _EN = """
@@ -44,7 +51,7 @@ ainda alguns algumas algum alguma antes apos após aqui aquela aquele aquilo are
 dela dele deles delas depois desde dos das disso disto entre essa esse essas esses esta estas este estes
 está estão ela ele elas eles eram era foi foram fui haja houve isso isto lhe mais mas mesmo meu meus minha
 minhas muito muita nas nem nos nossa nosso não nao num numa onde ou outra outro outras outros para pela
-pelas pelo pelos pois por porque qual quais quando quem que quer sem ser seu seus sua suas são sao tem
+pelas pelo pelos pois por porque pra pro sobre ate qual quais quando quem que quer sem ser seu seus sua suas são sao tem
 tinha também tambem tem temos teu teus tua tuas uma umas uns vai vão você voce vocês voces
 """
 _ES = """
@@ -65,6 +72,7 @@ def tokenize(text):
     text = _URL.sub(" ", str(text))
     text = _EMAIL.sub(" ", text)
     text = _JIRA_KEY.sub(" ", text)
+    text = _POSSESSIVE.sub("", text)
     words = set()
     for token in _TOKEN.findall(text.casefold()):
         if (MIN_WORD_LEN <= len(token) <= MAX_WORD_LEN
@@ -90,3 +98,23 @@ def select_words(doc_freq, n_tickets, blocklist=(), top=TOP_WORDS):
     kept.sort(key=lambda wc: (-wc[1], wc[0]))
     return kept[:top]
 
+
+
+def _strip_accents(word):
+    return "".join(c for c in unicodedata.normalize("NFKD", word) if not unicodedata.combining(c))
+
+
+def name_words(display_names):
+    """Casefolded word parts of display names, to keep people out of the cloud.
+
+    Names are split on whitespace, dots, hyphens and apostrophes; parts shorter
+    than MIN_WORD_LEN are ignored. Each part is also kept without accents, since
+    a summary may spell "Jo\u00e3o" as "joao".
+    """
+    parts = set()
+    for name in display_names:
+        for part in _NAME_SPLIT.split(str(name).casefold()):
+            if len(part) >= MIN_WORD_LEN:
+                parts.add(part)
+                parts.add(_strip_accents(part))
+    return parts

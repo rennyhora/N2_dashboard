@@ -206,13 +206,20 @@ def _top_known(pairs):
     return {"name": name, "count": count}
 
 
-def compute_wrapped(issues, year, acc, today=None):
+def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     """Compute every card's numbers for tickets *created in* `year`.
 
     `today` (a date) only decides whether the year is still in progress; it
     defaults to date.today(). Tickets with a missing `created` value, or one
     parsed to another year, are skipped. A `created` value the accessor cannot
     parse raises (e.g. ValueError): the caller is expected to report it.
+
+    `resolved_until` (a date, inclusive, in the ticket's own offset) is for the
+    PRIOR-year side of a year-over-year comparison: a resolution after that day is
+    ignored for the resolution-time stats only (median, fastest, resolved_n), as if
+    the ticket were still open then, so both years' medians cover tickets resolved
+    by the same point of their year. Nothing else changes; None (the default) means
+    "no cutoff".
     """
     today = today or date.today()
     is_retained   = _acc_fn(acc, "is_retained")
@@ -326,7 +333,12 @@ def compute_wrapped(issues, year, acc, today=None):
         if fields.get("resolutiondate"):
             h = hours_between(fields.get("created"), fields.get("resolutiondate"))
             if h is not None and h >= 0:
-                res_hours.append(h)
+                late = False
+                if resolved_until is not None:
+                    done_at = parse_dt(fields.get("resolutiondate"))
+                    late = done_at is not None and done_at.date() > resolved_until
+                if not late:
+                    res_hours.append(h)
 
     busiest_month = busiest_weekday = None
     if total:
@@ -372,7 +384,10 @@ def compute_wrapped(issues, year, acc, today=None):
         awards["fastest"]["n"] = len(aw_hours[awards["fastest"]["id"]])
     awards["has_winner"] = any(awards[k] for k in ("most_resolved", "fastest", "friday"))
 
-    top_words = wrapped_words.select_words(word_df, total, WORD_BLOCKLIST)
+    # People's own names never appear in the cloud (customers and noise: WORD_BLOCKLIST).
+    people = wrapped_words.name_words(list(rep_names.values()) + list(esc_names.values())
+                                      + list(aw_names.values()))
+    top_words = wrapped_words.select_words(word_df, total, tuple(WORD_BLOCKLIST) + tuple(people))
     words = {
         "available": len(top_words) >= wrapped_words.MIN_WORDS_TO_SHOW,
         "tickets": total,
@@ -419,6 +434,8 @@ def compute_wrapped(issues, year, acc, today=None):
             "compliance": _pct(sla_met, sla_available) if sla_available else None,
         },
         "tags": _ranked(tags, total, TOP_TAGS),
+        # every tag sharing the top count (tags[] is cut at TOP_TAGS), for the YoY "new #1" test
+        "tag_leaders": sorted(t for t, c in tags.items() if c == max(tags.values())) if tags else [],
         "squads": _ranked(squads, total, TOP_SQUADS),
         "weekdays": weekdays,
         "busiest_weekday": busiest_weekday,
@@ -465,6 +482,18 @@ def prior_year_window(year, today):
     return date(year - 1, 1, 1), prev_end, prev_end
 
 
+def prior_resolution_cutoff(year, today):
+    """`resolved_until` for the prior-year stats, or None when it adds nothing.
+
+    For a year in progress the current median only holds tickets resolved by today,
+    so the prior year is cut at the same month/day (its end date). For a completed
+    year both windows are whole years and nothing is cut.
+    """
+    if today >= date(year, 12, 31):
+        return None
+    return prior_year_window(year, today)[2]
+
+
 def _signed_pct(cur, prev):
     """Whole-number % change of cur vs prev, or None when prev is 0/missing."""
     if cur is None or not prev:
@@ -491,6 +520,13 @@ def compute_yoy(cur, prev):
     rate_prev = (prev.get("retention") or {}).get("rate", 0)
     tag_cur = (cur.get("tags") or [{}])[0].get("name")
     tag_prev = (prev.get("tags") or [{}])[0].get("name")
+    leaders_cur = set(cur.get("tag_leaders") or ([tag_cur] if tag_cur else []))
+    leaders_prev = set(prev.get("tag_leaders") or ([tag_prev] if tag_prev else []))
+    # "New #1" only for a genuine change: this year's leader is a real tag and is not
+    # among the tags that led (or tied for the lead) last year, nor the other way round.
+    # A tie flip, or an "Unknown" on either side, is not news.
+    new_top_tag = bool(tag_cur and tag_prev and UNKNOWN not in leaders_cur | leaders_prev
+                       and not (leaders_cur & leaders_prev))
     end = date.fromisoformat(cur["period_end"]) if cur.get("period_end") else None
     return {
         "usable": bool(total and prev_total),
@@ -504,8 +540,8 @@ def compute_yoy(cur, prev):
         "resolution": {"cur_hours": res_cur, "prev_hours": res_prev, "pct": res_pct,
                        "cur_label": (cur.get("resolution") or {}).get("median_label", "—"),
                        "prev_label": (prev.get("resolution") or {}).get("median_label", "—")},
-        "top_tag": {"cur": tag_cur, "prev": tag_prev,
-                    "new_top_tag": bool(tag_cur and tag_prev and tag_cur != tag_prev)},
+        "top_tag": {"cur": tag_cur, "prev": tag_prev, "new_top_tag": new_top_tag,
+                    "cur_unknown": tag_cur == UNKNOWN},
     }
 
 
@@ -669,9 +705,17 @@ def card_yoy(stats, palette=None):
         res_txt = f'{abs(rp)}% {"faster" if rp < 0 else "slower"}'
     tiles.append((res_txt, "Median resolution"))
     tag = y.get("top_tag") or {}
+    tiles = [(_esc(v), lab) for v, lab in tiles]
     if tag.get("cur"):
-        tiles.append((tag["cur"], "New #1 issue tag" if tag.get("new_top_tag") else "Top issue tag, same as last year"))
-    grid = "".join(f'<div class="wr-tile"><b>{_esc(v)}</b><span>{_esc(lab)}</span></div>' for v, lab in tiles)
+        if tag.get("new_top_tag"):
+            label = "New #1 issue tag"
+        elif tag.get("cur") == tag.get("prev"):
+            label = "Top issue tag, same as last year"
+        else:
+            label = "Top issue tag"
+        name = _esc(tag["cur"]) + (" " + _chip("no tag set", p) if tag.get("cur_unknown") else "")
+        tiles.append((name, label))
+    grid = "".join(f'<div class="wr-tile"><b>{v}</b><span>{_esc(lab)}</span></div>' for v, lab in tiles)
     delta = vol.get("delta", 0)
     inner = (
         f'<div class="wr-hero"><span class="wr-arrow">{arrow}</span>'
@@ -948,7 +992,7 @@ def card_awards(stats, palette=None):
             cls = "wr-award wr-award-empty"
         tiles.append(f'<div class="{cls}"><div class="wr-trophy">\U0001F3C6</div>'
                      f'<div class="wr-award-title">{_esc(title)}</div>{body}</div>')
-    note = (f'Credited to the assignee of tickets N2 retained and resolved in {stats["year"]}. '
+    note = (f'Credited to the assignee of tickets N2 retained that were created and resolved in {stats["year"]}. '
             f'Fastest: lowest median time to resolve, {minimum}+ tickets. '
             f'Friday-afternoon survivor: most resolved tickets created on a Friday at or after '
             f'{FRIDAY_AFTERNOON_HOUR}:00.')

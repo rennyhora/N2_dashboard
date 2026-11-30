@@ -79,9 +79,10 @@ progress dots and the Next/Back bounds follow the real sequence.
   tickets** (tickets N2 kept, not escalated); tickets are credited to the assignee
   Jira holds when the data is loaded, grouped by Jira account (not by display
   name). Unassigned tickets, integration/automation accounts ("app" type) and
-  `IGNORED_PEOPLE` never win. Only tickets **resolved in the year** (a
-  `resolutiondate` inside it) count, for all three awards:
-  - *Most tickets resolved*: the most retained tickets resolved in the year.
+  `IGNORED_PEOPLE` never win. Only tickets **created and resolved in the year** (created
+  in it, with a `resolutiondate` inside it) count, for all three awards; a ticket created
+  in the year but resolved in the next one does not:
+  - *Most tickets resolved*: the most retained tickets created and resolved in the year.
   - *Fastest resolver*: the lowest **median** wall-clock time between created and
     resolved (the same hours the dashboard uses; negative values are ignored), among
     assignees with at least `MIN_AWARD_TICKETS` (20, a constant in `wrapped.py`)
@@ -101,7 +102,12 @@ progress dots and the Next/Back bounds follow the real sequence.
   times). Two filters keep it safe and useful:
   - *privacy floor:* a word must be in at least `max(5, 0.1% of the year's tickets)`
     tickets, so a customer's or a person's name seen in one or two tickets can never
-    show up (a name that is in 5+ tickets still can: remove it with the blocklist);
+    show up (a customer name that is in 5+ tickets still can: remove it with the blocklist);
+  - *people:* every word part of the display names of the people in the data (reporters,
+    escalation assignees, award assignees; split on spaces, dots, hyphens and apostrophes,
+    parts under 3 characters ignored, also without accents) is dropped, so a colleague's
+    own name never appears, however often it is typed. Possessives (`customer's`) count
+    as the bare word;
   - *boilerplate:* words in more than 40% of all tickets (templated summaries) are dropped.
   `WORD_BLOCKLIST` in `wrapped.py` (casefolded words, empty by default) drops anything
   else that is just noise, the same way `IGNORED_PEOPLE` works for people. The top 30
@@ -117,8 +123,19 @@ progress dots and the Next/Back bounds follow the real sequence.
   ticket volume in % with an arrow, in a deliberately neutral colour scheme (more
   tickets is neither good nor bad); the tiles show the retention-rate change in
   percentage points, the median resolution time change in % (faster/slower) and the
-  top issue tag (flagged "New #1 issue tag" when it changed). Percentages are
-  whole numbers, and are left out when last year's value is 0 or missing.
+  top issue tag. Percentages are whole numbers, and are left out when last year's
+  value is 0 or missing.
+  - *Resolution is compared like for like.* For a year in progress the current
+    median only holds tickets resolved so far (the slow ones are still open), while
+    last year's same-dates tickets have had a whole year to close. So last year's
+    resolutions count only up to the same month/day of last year (`resolved_until` in
+    `compute_wrapped`, set by `prior_resolution_cutoff`); a later resolution is treated as
+    still open for the resolution-time numbers of last year only. Nothing else of last
+    year's stats changes. For a completed year both sides are whole years and no cutoff applies.
+  - *"New #1 issue tag"* is shown only for a genuine change: this year's leading tag is
+    a real tag and is not among the tags that led (or tied for the lead) last year, and
+    vice versa. A tie flip, or an "Unknown" on either side, is not flagged; an "Unknown"
+    leader is shown with the same "no tag set" label as the tag card.
   It costs a **second Jira request** (the loading spinner says so) with the same
   fields. If that request fails, or last year has no tickets, the card is
   skipped and the rest of the story works as usual (a small toast says so on a
@@ -165,6 +182,12 @@ The two people cards are defined as follows:
   Enter/Space on a focused button press that button; use arrows or Page Up/Down
   with a clicker. Key control is best-effort (a small script clicks the on-screen
   buttons), so the buttons always remain as a fallback.
+- **Rough early in the year:** "today" counts as a full day in the ticket interval, the
+  Day of Chaos "normal day" and the year-over-year windows, so in the first days of
+  January (Jan 1-3) those figures are rough. The "normal day" is the average over
+  calendar days, weekends included.
+- **Screen sizes:** present mode is checked at 1024x768, 1280x720, 1366x768, 1440x900,
+  1920x1080 and 2560x1440. Smaller screens (e.g. 1024x600) are not supported.
 - **Data quality:** the comparison card and the word cloud are only as good as the
   data behind them. "Compared to last year" depends on the saved Jira filter
   describing last year the same way as this year; the word cloud depends on

@@ -232,6 +232,8 @@ class AppWrappedTests(unittest.TestCase):
         self._post(prior_error=requests.HTTPError("prior boom"))
         at = self._open_story()
         self.assertEqual(len(at.error), 0)                           # no error page
+        self.assertTrue(any("skipped" in t.value and str(datetime.today().year - 1) in t.value
+                            for t in at.toast), [t.value for t in at.toast])   # the user is told
         stats = at.session_state["wrapped_stats"]
         self.assertIsNone(stats["yoy"])
         self.assertEqual(wrapped.card_count(stats), 12)
@@ -274,6 +276,16 @@ class AppWrappedTests(unittest.TestCase):
         self.assertIn("Ada Testperson", card)                      # 2 retained resolved
         self.assertIn("Runner-up: Bo Placeholder (1 ticket)", card)   # escalated + app ones not counted
         self.assertNotIn("Fake Automation Bot", card)
+
+    @unittest.skipIf(datetime.today().date() >= date(datetime.today().year, 12, 31), "year is complete")
+    def test_prior_year_resolutions_after_the_same_day_are_ignored_in_a_year_in_progress(self):
+        y = datetime.today().year
+        prior = [fx.issue("L1", f"{y - 1}-01-05T10:00:00.000+0000", f"{y - 1}-01-06T10:00:00.000+0000", squad="S"),
+                 fx.issue("L2", f"{y - 1}-01-06T10:00:00.000+0000", f"{y - 1}-12-31T10:00:00.000+0000", squad="S")]
+        self._post(prior=prior)
+        at = self._open_story()
+        r = at.session_state["wrapped_stats"]["yoy"]["resolution"]
+        self.assertEqual(r["prev_hours"], 24)                        # L2 was resolved after today's date last year
 
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()

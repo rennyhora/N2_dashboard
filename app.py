@@ -550,7 +550,11 @@ if st.session_state.get("wrapped_open"):
                 try:
                     p_from, p_to, p_today = wrapped.prior_year_window(w_year, w_today)
                     p_issues = fetch_all_issues(str(p_from), str(p_to), email, token, JIRA_FIELDS)
-                    p_stats  = wrapped.compute_wrapped(p_issues, w_year - 1, WRAPPED_ACC, today=p_today)
+                    # Like for like: the current median only holds tickets resolved so far, so
+                    # last year's resolutions count only up to the same month/day (a year in progress).
+                    p_stats  = wrapped.compute_wrapped(
+                        p_issues, w_year - 1, WRAPPED_ACC, today=p_today,
+                        resolved_until=wrapped.prior_resolution_cutoff(w_year, w_today))
                     w_stats["yoy"] = wrapped.compute_yoy(w_stats, p_stats)
                 except Exception:
                     w_stats["yoy"] = None

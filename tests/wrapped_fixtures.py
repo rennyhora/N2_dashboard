@@ -172,10 +172,11 @@ def sample_issues():
 
 # Prior-year fixture for the year-over-year card, evaluated for year 2024 with
 # today = date(2024, 12, 31) (the same dates as a completed 2025):
-#   total 4; retained P1, P2, P4 = 3 -> 75%; top tag Billing Issue (3)
+#   total 4; retained P1, P2, P4 = 3 -> 75%; top tag Old Favourite (3)
 #   resolved hours P1=48, P2=72, P4=24 -> median 48h ("2.0d")
-# Against sample_issues() (total 5, 60%, median 24h, top tag Access Problem) that is:
-#   volume +25% (+1), retention -15 pp, median -50% (faster), new #1 tag.
+# Against sample_issues() (total 5, 60%, median 24h, top tag tied Access Problem / Billing Issue)
+# that is: volume +25% (+1), retention -15 pp, median -50% (faster), new #1 tag (Old Favourite
+# led last year and does not appear this year).
 PRIOR_YEAR = 2024
 PRIOR_TODAY = date(2024, 12, 31)
 
@@ -183,11 +184,11 @@ PRIOR_TODAY = date(2024, 12, 31)
 def prior_issues():
     return [
         issue("P1", "2024-02-05T10:00:00.000+0000", "2024-02-07T10:00:00.000+0000",
-              done=True, retained=True, squad="DOTS-Alpha", tag="Billing_Issue"),
+              done=True, retained=True, squad="DOTS-Alpha", tag="Old_Favourite"),
         issue("P2", "2024-02-06T10:00:00.000+0000", "2024-02-09T10:00:00.000+0000",
-              done=True, retained=True, squad="DOTS-Alpha", tag="Billing_Issue"),
+              done=True, retained=True, squad="DOTS-Alpha", tag="Old_Favourite"),
         issue("P3", "2024-08-01T10:00:00.000+0000", None,
-              done=False, retained=False, squad="Growth-Beta", tag="Billing_Issue"),
+              done=False, retained=False, squad="Growth-Beta", tag="Old_Favourite"),
         issue("P4", "2024-09-09T10:00:00.000+0000", "2024-09-10T10:00:00.000+0000",
               done=True, retained=True, squad="Growth-Beta", tag="Access_Problem"),
     ]

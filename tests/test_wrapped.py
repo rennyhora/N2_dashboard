@@ -345,13 +345,15 @@ class YearOverYearTests(unittest.TestCase):
         self.assertEqual(y["retention"], {"cur": 60, "prev": 75, "delta_pp": -15})
         r = y["resolution"]
         self.assertEqual((r["cur_hours"], r["prev_hours"], r["pct"]), (24, 48, -50))
-        self.assertEqual(y["top_tag"], {"cur": "Access Problem", "prev": "Billing Issue", "new_top_tag": True})
+        self.assertEqual(y["top_tag"], {"cur": "Access Problem", "prev": "Old Favourite", "new_top_tag": True,
+                                         "cur_unknown": False})
         self.assertEqual(y["window"], "Jan 1 - Dec 31")
 
     def test_same_top_tag_is_not_new(self):
-        cur = [fx.issue("a", "2025-03-03T10:00:00.000+0000", tag="Billing_Issue")]
+        cur = [fx.issue("a", "2025-03-03T10:00:00.000+0000", tag="Old_Favourite")]
         y = wrapped.compute_yoy(*yoy_pair(cur_issues=cur))
-        self.assertEqual(y["top_tag"], {"cur": "Billing Issue", "prev": "Billing Issue", "new_top_tag": False})
+        self.assertEqual(y["top_tag"], {"cur": "Old Favourite", "prev": "Old Favourite", "new_top_tag": False,
+                                         "cur_unknown": False})
 
     def test_volume_down_and_flat(self):
         many = [fx.issue(f"M{n}", "2024-05-05T10:00:00.000+0000") for n in range(10)]
@@ -459,6 +461,165 @@ class YoyCardTests(unittest.TestCase):
         out = wrapped.card_yoy(cur_s)
         self.assertNotIn("<script>", out)
         self.assertIn("&lt;script&gt;", out)
+
+
+class ResolutionLikeForLikeTests(unittest.TestCase):
+    """The prior year's median only counts resolutions up to the same point of ITS year."""
+
+    CUTOFF = date(2024, 11, 30)
+
+    def prior(self, **kw):
+        issues = [
+            fx.issue("a", "2024-02-01T10:00:00.000+0000", "2024-02-02T10:00:00.000+0000", retained=True,
+                     squad="S", tag="T_One"),                                 # 24 h, before the cutoff
+            fx.issue("b", "2024-03-01T10:00:00.000+0000", "2024-03-04T10:00:00.000+0000", retained=False,
+                     squad="S", tag="T_One"),                                 # 72 h, before the cutoff
+            fx.issue("c", "2024-04-01T10:00:00.000+0000", "2024-12-20T10:00:00.000+0000", retained=True,
+                     squad="S", tag="T_Two"),                                 # resolved AFTER the cutoff
+        ]
+        return wrapped.compute_wrapped(issues, 2024, fx.ACC, today=self.CUTOFF, **kw)
+
+    def test_none_keeps_the_old_behaviour(self):
+        s = self.prior()
+        self.assertEqual(s["resolution"]["resolved_n"], 3)
+        self.assertEqual(s, self.prior(resolved_until=None))
+        self.assertAlmostEqual(s["resolution"]["median_hours"], 72)          # 24, 72 and ~6.5 months
+
+    def test_a_resolution_after_the_cutoff_leaves_the_resolution_stats(self):
+        s = self.prior(resolved_until=self.CUTOFF)
+        r = s["resolution"]
+        self.assertEqual(r["resolved_n"], 2)
+        self.assertAlmostEqual(r["median_hours"], 48)                        # median of 24 and 72
+        self.assertAlmostEqual(r["fastest_hours"], 24)
+
+    def test_nothing_but_the_resolution_stats_changes(self):
+        base, cut = self.prior(), self.prior(resolved_until=self.CUTOFF)
+        for stats in (base, cut):
+            stats.pop("resolution")
+        self.assertEqual(base, cut)                                          # totals, retention, tags, awards...
+
+    def test_the_cutoff_day_is_inclusive_to_the_end_of_that_day(self):
+        issues = [fx.issue("a", "2024-11-01T10:00:00.000+0000", "2024-11-30T23:59:00.000+0000"),
+                  fx.issue("b", "2024-11-01T10:00:00.000+0000", "2024-12-01T00:01:00.000+0000")]
+        s = wrapped.compute_wrapped(issues, 2024, fx.ACC, today=self.CUTOFF, resolved_until=self.CUTOFF)
+        self.assertEqual(s["resolution"]["resolved_n"], 1)
+
+    def test_cutoff_uses_the_offset_jira_returns(self):
+        # 22:00 on Nov 30 at -03:00 is already Dec 1st in UTC; it is still Nov 30 for the ticket.
+        issues = [fx.issue("a", "2024-11-01T10:00:00.000-0300", "2024-11-30T22:00:00.000-0300")]
+        s = wrapped.compute_wrapped(issues, 2024, fx.ACC, today=self.CUTOFF, resolved_until=self.CUTOFF)
+        self.assertEqual(s["resolution"]["resolved_n"], 1)
+
+    def simulated_pair(self, cut):
+        """The IDENTICAL process in both years, loaded on 2026-11-30.
+
+        A ticket is created every day, Jan 1..Nov 30, and takes 5 to 200 days to
+        resolve. In 2026 a ticket only has a resolutiondate if it was resolved by now; the 2025
+        tickets have had a year, so they are all resolved.
+        """
+        today = date(2026, 11, 30)
+        durations = [5, 20, 40, 60, 80, 120, 200]
+
+        def year_issues(year, as_of):
+            out = []
+            day = date(year, 1, 1)
+            n = 0
+            while day <= date(year, 11, 30):
+                due = date.fromordinal(day.toordinal() + durations[n % 7])
+                resolved = f"{due.isoformat()}T10:00:00.000+0000" if (as_of is None or due <= as_of) else None
+                out.append(fx.issue(f"{year}-{n}", f"{day.isoformat()}T10:00:00.000+0000", resolved,
+                                    done=bool(resolved), retained=True, squad="S", tag="T_One"))
+                day = date.fromordinal(day.toordinal() + 1)
+                n += 1
+            return out
+
+        cur = wrapped.compute_wrapped(year_issues(2026, today), 2026, fx.ACC, today=today)
+        _, _, prev_today = wrapped.prior_year_window(2026, today)
+        kw = {"resolved_until": wrapped.prior_resolution_cutoff(2026, today)} if cut else {}
+        prev = wrapped.compute_wrapped(year_issues(2025, None), 2025, fx.ACC, today=prev_today, **kw)
+        return wrapped.compute_yoy(cur, prev)
+
+    def test_identical_process_reads_about_zero_change_with_the_cutoff(self):
+        y = self.simulated_pair(cut=True)
+        self.assertEqual(y["resolution"]["pct"], 0)
+        self.assertIn("about the same", wrapped.card_yoy(dict(compute([]), yoy=y)))
+
+    def test_without_the_cutoff_the_tile_is_biased_towards_faster(self):
+        # Documents the bug this fixes: same process, yet the tile claims a change.
+        y = self.simulated_pair(cut=False)
+        self.assertLess(y["resolution"]["pct"], 0)
+        self.assertIn("faster", wrapped.card_yoy(dict(compute([]), yoy=y)))
+
+    def test_cutoff_only_for_a_year_in_progress(self):
+        self.assertEqual(wrapped.prior_resolution_cutoff(2026, date(2026, 11, 30)), date(2025, 11, 30))
+        self.assertEqual(wrapped.prior_resolution_cutoff(2028, date(2028, 2, 29)), date(2027, 2, 28))
+        self.assertIsNone(wrapped.prior_resolution_cutoff(2025, date(2026, 1, 15)))     # completed year
+        self.assertIsNone(wrapped.prior_resolution_cutoff(2026, date(2026, 12, 31)))
+
+    def test_completed_year_comparison_is_unchanged(self):
+        cur, prev = yoy_pair()
+        cut = wrapped.prior_resolution_cutoff(2025, fx.TODAY)
+        again = wrapped.compute_wrapped(fx.prior_issues(), fx.PRIOR_YEAR, fx.ACC, today=fx.PRIOR_TODAY,
+                                        resolved_until=cut)
+        self.assertEqual(wrapped.compute_yoy(cur, prev), wrapped.compute_yoy(cur, again))
+
+
+class YoyTopTagTests(unittest.TestCase):
+    def pair(self, cur_tags, prev_tags):
+        mk = lambda y, tags: [fx.issue(f"{y}{n}", f"{y}-05-05T10:00:00.000+0000", tag=t, squad="S")
+                              for n, t in enumerate(tags)]
+        cur = compute(mk(2025, cur_tags))
+        prev = compute(mk(2024, prev_tags), year=2024, today=fx.PRIOR_TODAY)
+        return cur, prev
+
+    def tag(self, cur_tags, prev_tags):
+        cur, prev = self.pair(cur_tags, prev_tags)
+        return wrapped.compute_yoy(cur, prev)["top_tag"]
+
+    def test_genuine_change_is_new(self):
+        t = self.tag(["B_Tag"] * 3 + ["A_Tag"], ["A_Tag"] * 3 + ["B_Tag"])
+        self.assertEqual((t["cur"], t["prev"], t["new_top_tag"]), ("B Tag", "A Tag", True))
+
+    def test_same_leader_is_not_new(self):
+        self.assertFalse(self.tag(["A_Tag"] * 3, ["A_Tag"] * 2 + ["B_Tag"])["new_top_tag"])
+
+    def test_pure_tie_flip_is_not_new(self):
+        # last year A led alone; this year A and B tie and B sorts after A, so A stays a leader
+        self.assertFalse(self.tag(["A_Tag"] * 2 + ["B_Tag"] * 2, ["A_Tag"] * 3)["new_top_tag"])
+        # last year B and A tied (A listed first); this year B leads alone: B led last year too
+        self.assertFalse(self.tag(["B_Tag"] * 3, ["A_Tag"] * 2 + ["B_Tag"] * 2)["new_top_tag"])
+        # a four-way lead last year (more than the three tags the stats list)
+        self.assertFalse(self.tag(["D_Tag"] * 3, ["A_Tag", "B_Tag", "C_Tag", "D_Tag"])["new_top_tag"])
+
+    def test_tag_leaders_lists_every_tied_tag(self):
+        cur, _ = self.pair(["A_Tag", "B_Tag", "C_Tag", "D_Tag"], ["A_Tag"])
+        self.assertEqual(cur["tag_leaders"], ["A Tag", "B Tag", "C Tag", "D Tag"])
+        self.assertEqual(compute([])["tag_leaders"], [])
+
+    def test_unknown_is_never_new(self):
+        t = self.tag([None] * 3, ["A_Tag"] * 3)                  # this year's leader is "Unknown"
+        self.assertEqual((t["cur"], t["cur_unknown"], t["new_top_tag"]), ("Unknown", True, False))
+        self.assertFalse(self.tag(["A_Tag"] * 3, [None] * 3)["new_top_tag"])   # last year's was "Unknown"
+
+    def test_unknown_gets_the_no_tag_set_treatment_on_the_tile(self):
+        cur, prev = self.pair([None] * 3, ["A_Tag"] * 3)
+        cur["yoy"] = wrapped.compute_yoy(cur, prev)
+        out = wrapped.card_yoy(cur)
+        self.assertIn("Unknown", out)
+        self.assertIn("no tag set", out)
+        self.assertNotIn("New #1", out)
+
+    def test_tile_labels(self):
+        def label(cur_tags, prev_tags):
+            cur, prev = self.pair(cur_tags, prev_tags)
+            cur["yoy"] = wrapped.compute_yoy(cur, prev)
+            return wrapped.card_yoy(cur)
+        self.assertIn("New #1 issue tag", label(["B_Tag"] * 2, ["A_Tag"] * 2))
+        self.assertIn("Top issue tag, same as last year", label(["A_Tag"] * 2, ["A_Tag"] * 2))
+        out = label(["A_Tag"] * 2 + ["B_Tag"] * 2, ["B_Tag"] * 3)                # tie flip: neutral label
+        self.assertNotIn("New #1", out)
+        self.assertNotIn("same as last year", out)
+        self.assertIn("Top issue tag<", out)
 
 
 class IntervalTests(unittest.TestCase):
@@ -1008,7 +1169,7 @@ class AwardsTests(unittest.TestCase):
 
     def test_footnote_documents_the_definitions(self):
         out = wrapped.card_awards(compute(many_awards("a", fx.ADA, 1)))
-        self.assertIn("assignee of tickets N2 retained and resolved in 2025", out)
+        self.assertIn("assignee of tickets N2 retained that were created and resolved in 2025", out)
         self.assertIn("20+ tickets", out)
         self.assertIn("created on a Friday at or after 15:00", out)
 
