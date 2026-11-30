@@ -260,6 +260,10 @@ class CardHtmlTests(unittest.TestCase):
         self.assertEqual(css.count("<style>"), css.count("</style>"))
 
 
+DEFAULT_IGNORED = ("Infra SVC Salesforce Dispatcher",)   # service account, not a person
+DISPATCHER = fx.user("acc-dispatch", "Infra SVC Salesforce Dispatcher")
+
+
 def person_issue(key, assignee=None, reporter=None, retained=False, created="2025-05-05T10:00:00.000+0000"):
     return fx.issue(key, created, retained=retained, squad="Sq", assignee=assignee, reporter=reporter)
 
@@ -347,7 +351,63 @@ class PeopleStatsTests(unittest.TestCase):
         self.assertEqual(s["escalation_targets"]["ignored"], 1)
         self.assertEqual([p["name"] for p in s["top_reporters"]["people"]], ["Bo Placeholder"])
         self.assertEqual(s["top_reporters"]["ignored"], 1)
-        self.assertEqual(wrapped.IGNORED_PEOPLE, ())            # default stays empty
+        self.assertEqual(wrapped.IGNORED_PEOPLE, DEFAULT_IGNORED)  # patching is undone
+
+    def test_default_ignored_people_is_the_salesforce_dispatcher(self):
+        self.assertEqual(wrapped.IGNORED_PEOPLE, DEFAULT_IGNORED)
+
+    def test_dispatcher_is_excluded_from_both_rankings_in_any_case_or_spacing(self):
+        variants = [fx.user("d1", "infra svc salesforce dispatcher"),
+                    fx.user("d2", "  INFRA   SVC Salesforce   Dispatcher "),
+                    DISPATCHER]
+        issues = [person_issue(f"d{n}", assignee=v, reporter=v) for n, v in enumerate(variants)]
+        issues += [person_issue("a", assignee=fx.ADA, reporter=fx.ADA)]
+        s = compute(issues)
+        for ranking in (s["escalation_targets"]["people"], s["top_reporters"]["people"]):
+            self.assertEqual([p["name"] for p in ranking], ["Ada Testperson"])
+        self.assertEqual(s["escalation_targets"]["ignored"], 3)
+        self.assertEqual(s["top_reporters"]["ignored"], 3)
+        # not double counted as unassigned / no reporter / app account
+        self.assertEqual(s["escalation_targets"]["unassigned"], 0)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 0)
+        self.assertEqual(s["top_reporters"]["app_reporters"], 0)
+        # still part of the denominators: Ada is 1 of 4 tickets
+        self.assertEqual(s["top_reporters"]["people"][0]["share"], 25)
+
+    def test_true_number_one_shows_when_the_dispatcher_would_have_won(self):
+        issues = [person_issue(f"d{n}", reporter=DISPATCHER) for n in range(5)]
+        issues += [person_issue("a", reporter=fx.ADA), person_issue("a2", reporter=fx.ADA),
+                   person_issue("b", reporter=fx.BO)]
+        top = self.rep(issues)["people"]
+        self.assertEqual([(p["name"], p["count"]) for p in top], [("Ada Testperson", 2), ("Bo Placeholder", 1)])
+        with mock.patch.object(wrapped, "IGNORED_PEOPLE", ()):          # without the ignore list
+            self.assertEqual(self.rep(issues)["people"][0]["name"], DISPATCHER["displayName"])
+
+    def test_app_and_ignored_exclusions_are_not_double_counted(self):
+        app_dispatcher = fx.user("acc-d-app", "Infra SVC Salesforce Dispatcher", app=True)
+        issues = [person_issue("1", reporter=app_dispatcher),     # both app AND ignored -> app only
+                  person_issue("2", reporter=DISPATCHER),         # ignored only
+                  person_issue("3", reporter=fx.BOT),             # app only
+                  person_issue("4", reporter=fx.ADA)]
+        tr = self.rep(issues)
+        self.assertEqual((tr["app_reporters"], tr["ignored"], tr["no_reporter"]), (2, 1, 0))
+        self.assertEqual(tr["app_reporters"] + tr["ignored"] + sum(p["count"] for p in tr["people"]), 4)
+
+    def test_reporter_footnote_counts_automation_tickets_without_naming_the_account(self):
+        issues = [person_issue("1", reporter=DISPATCHER), person_issue("2", reporter=DISPATCHER),
+                  person_issue("3", reporter=fx.BOT), person_issue("4", reporter=fx.ADA)]
+        out = wrapped.card_top_reporter(compute(issues))
+        self.assertIn("3 automation tickets excluded", out)
+        self.assertNotIn("Dispatcher", out)
+        self.assertNotIn("Fake Automation", out)
+
+    def test_escalation_footnote_counts_ignored_assignees(self):
+        issues = [person_issue("1", assignee=DISPATCHER), person_issue("2", assignee=fx.ADA),
+                  person_issue("3")]
+        out = wrapped.card_escalation_target(compute(issues))
+        self.assertIn("1 automation ticket excluded", out)
+        self.assertIn("1 escalated ticket without an assignee not counted", out)
+        self.assertNotIn("Dispatcher", out)
 
     def test_no_escalations_and_no_reporter_data_fall_back_gracefully(self):
         issues = [person_issue("a", retained=True)]             # nobody assigned, no reporter
@@ -383,7 +443,7 @@ class PeopleStatsTests(unittest.TestCase):
         self.assertIn("1 escalated ticket without an assignee not counted", a)
         self.assertIn("Ada Testperson", b)
         self.assertIn("keeps the queue interesting", b)
-        self.assertIn("Excludes 1 ticket opened by integrations", b)
+        self.assertIn("1 automation ticket excluded", b)
         self.assertIn("1 ticket had no reporter", b)
         self.assertIn("Bo Placeholder", b)                       # rank 2 row
 
@@ -447,7 +507,8 @@ class PresentationAssetsTests(unittest.TestCase):
                     '[data-testid="stMainBlockContainer"]', ".block-container"):
             self.assertIn(sel, css)
         self.assertIn("display: none", css)
-        self.assertIn("min(1200px, 94vw)", css)
+        self.assertIn("min(1560px, 97vw)", css)
+        self.assertIn("max-width: 760px", wrapped.story_css())     # normal story width unchanged
         self.assertIn("100vh", css)
         self.assertIn("clamp(", css)
         self.assertIn("@keyframes wr-hint", css)
@@ -464,6 +525,7 @@ class PresentationAssetsTests(unittest.TestCase):
         self.assertIn("@media (max-height: 960px)", css)
         self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 960)
         self.assertIn("grid-template-columns: repeat(3, 1fr)", css)   # compact recap grid
+        self.assertIn("@media (min-height: 1200px) and (min-width: 2200px)", css)   # 2560x1440 scale-up
         self.assertIn("-webkit-line-clamp: 2", css)                   # long names can't blow up tiles
         self.assertIn('[data-testid="stVerticalBlock"] { gap: 8px', css)
         self.assertEqual(css.count("{"), css.count("}"))               # balanced braces

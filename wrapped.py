@@ -61,12 +61,14 @@ TOP_SQUADS = 5
 TOP_TAGS = 3
 TOP_PEOPLE = 5
 
-# Display names (matched case-insensitively) left out of BOTH people rankings
-# (escalation targets and top reporters), e.g. a noisy integration user that Jira
-# reports as a normal account:  IGNORED_PEOPLE = ("Jira Automation Bridge",)
+# Display names left out of BOTH people rankings (escalation targets and top
+# reporters). Matching ignores case and extra whitespace.
+# "Infra SVC Salesforce Dispatcher" is a Salesforce-to-Jira automation that creates
+# tickets, so it would always be #1 on "who opens the most Jira".
 # Ignored tickets still count in the share denominators; they are reported in
-# the stats under "ignored".
-IGNORED_PEOPLE = ()
+# the stats under "ignored" (kept separate from "app_reporters" and from
+# unassigned/no-reporter, and never counted twice).
+IGNORED_PEOPLE = ("Infra SVC Salesforce Dispatcher",)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -91,6 +93,11 @@ def _person(raw):
     if not name:
         return None
     return {"id": str(raw.get("id") or name), "name": name, "is_app": bool(raw.get("is_app"))}
+
+
+def _norm_name(name):
+    """Case- and whitespace-insensitive form of a display name."""
+    return " ".join(str(name).split()).casefold()
 
 
 def _rank_people(counts, names, total, limit):
@@ -140,7 +147,7 @@ def compute_wrapped(issues, year, acc, today=None):
     # their "no data" state instead of raising.
     get_assignee  = _acc_opt(acc, "get_assignee")
     get_reporter  = _acc_opt(acc, "get_reporter")
-    ignored = {str(n).casefold() for n in IGNORED_PEOPLE}
+    ignored = {_norm_name(n) for n in IGNORED_PEOPLE}
 
     partial = today < date(year, 12, 31)
     # months_elapsed deliberately counts the in-progress month as a full month
@@ -188,7 +195,7 @@ def compute_wrapped(issues, year, acc, today=None):
                 who = _person(get_assignee(issue))
                 if who is None:
                     esc_unassigned += 1
-                elif who["name"].casefold() in ignored:
+                elif _norm_name(who["name"]) in ignored:
                     esc_ignored += 1
                 else:
                     esc_counts[who["id"]] = esc_counts.get(who["id"], 0) + 1
@@ -199,7 +206,7 @@ def compute_wrapped(issues, year, acc, today=None):
                 rep_missing += 1
             elif who["is_app"]:
                 rep_app += 1
-            elif who["name"].casefold() in ignored:
+            elif _norm_name(who["name"]) in ignored:
                 rep_ignored += 1
             else:
                 rep_counts[who["id"]] = rep_counts.get(who["id"], 0) + 1
@@ -562,8 +569,13 @@ def card_escalation_target(stats, palette=None):
         fallback = ("No named assignee on escalations",
                     f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} "
                     "had no assignee yet.")
-    note = (f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} without an "
-            "assignee not counted." if unassigned else "")
+    parts = []
+    if unassigned:
+        parts.append(f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} without an "
+                     "assignee not counted")
+    if et.get("ignored"):
+        parts.append(f"{_plural(et['ignored'], 'automation ticket', 'automation tickets')} excluded")
+    note = ("; ".join(parts) + ".") if parts else ""
     return _people_card(8, "Who we asked for help the most", et.get("people") or [], p,
                         "was our most-called escalation partner 🤝",
                         "escalations", "of everything we escalated", fallback, note)
@@ -577,9 +589,9 @@ def card_top_reporter(stats, palette=None):
     else:
         fallback = ("No named reporters", "None of these tickets has a person as reporter.")
     parts = []
-    if tr.get("app_reporters"):
-        parts.append(f"Excludes {_plural(tr['app_reporters'], 'ticket', 'tickets')} "
-                     "opened by integrations")
+    automation = (tr.get("app_reporters") or 0) + (tr.get("ignored") or 0)
+    if automation:
+        parts.append(f"{_plural(automation, 'automation ticket', 'automation tickets')} excluded")
     if tr.get("no_reporter"):
         parts.append(f"{_plural(tr['no_reporter'], 'ticket', 'tickets')} had no reporter")
     note = ("; ".join(parts) + ".") if parts else ""
@@ -877,7 +889,7 @@ def present_css():
   [data-testid="collapsedControl"], [data-testid="stHeader"], header,
   [data-testid="stToolbar"] { display: none !important; }
   [data-testid="stMainBlockContainer"], .block-container {
-      max-width: min(1200px, 94vw) !important; padding: 8px 0 0 !important;
+      max-width: min(1560px, 97vw) !important; padding: 8px 0 0 !important;
   }
   [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] { gap: 8px !important; }
   /* Fixed-height card: the controls row below it always stays on screen */
@@ -923,6 +935,11 @@ def present_css():
     .wr-card .wr-rank-name { font-size: clamp(14px, min(1.8vw, 2.8vh), 28px); margin-bottom: 2px; }
     .wr-card .wr-rank-count { font-size: clamp(17px, min(2.2vw, 3.4vh), 36px); line-height: 1.1; }
     .wr-card .wr-rank-track { height: 6px; }
+  }
+  /* Very large displays (e.g. 2560x1440): the clamp() caps stop growing, so scale
+     the card body up a little instead of leaving it sparse. */
+  @media (min-height: 1200px) and (min-width: 2200px) {
+    .wr-card .wr-body { zoom: 1.25; }
   }
   /* Unobtrusive "Exit present" control */
   .st-key-wrapped_exit_present button { opacity: .4; font-size: 12px; min-height: 0; transition: opacity .2s; }

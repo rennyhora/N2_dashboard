@@ -79,14 +79,17 @@ The two people cards are defined as follows:
 - People are grouped by Jira account (two people with the same display name stay
   separate). Unassigned tickets and Jira integrations/automation reporters
   (account type "app") are left out, and the card footnote says how many.
-  `IGNORED_PEOPLE` in `wrapped.py` lists extra display names (case-insensitive) to
-  exclude from both rankings, e.g. a noisy integration user.
+  `IGNORED_PEOPLE` in `wrapped.py` lists display names (case- and
+  whitespace-insensitive) excluded from both rankings. It defaults to
+  `("Infra SVC Salesforce Dispatcher",)`, a Salesforce-to-Jira automation that
+  creates tickets and would otherwise always be #1 reporter. The card footnotes
+  say how many automation tickets were excluded.
 
 - **Open it:** in the sidebar, pick a year (the current year or one of the two
   before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
 - **Navigate:** **Next →** / **← Back** buttons (keyboard keys also work, see below), and **✕ Close** to return to the dashboard.
 - **Present mode:** click **🖥️ Present** under the card to hide the sidebar and
-  Streamlit chrome and scale the card to fill the screen (for a projector). Leave
+  Streamlit chrome and scale the card to fill the screen, up to ~1560px wide (for a projector). Leave
   with **Exit present** or **Esc**; **Close** also leaves it.
 - **Keys / clicker:** Next = →, ↓, Space, Page Down, Enter. Back = ←, ↑, Page Up.
   Esc = exit present mode. A presentation clicker that sends these keys works.
