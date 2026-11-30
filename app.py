@@ -38,6 +38,9 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
+import wrapped
+from jira_users import person_from_user
+
 load_dotenv()
  
 # ─────────────────────────────────────────────────────────────────────────────
@@ -49,7 +52,7 @@ RETAINED_SQUAD = "CX Tech-L2"
 JIRA_BASE      = f"https://api.atlassian.com/ex/jira/{CLOUD_ID}/rest/api/3"
 JIRA_FIELDS    = (
     "summary,status,assignee,created,resolutiondate,project,"
-    "customfield_10950,customfield_10033,customfield_15420,customfield_17153,priority"
+    "customfield_10950,customfield_10033,customfield_15420,customfield_17153,priority,reporter"
 )
 
 # TLS verification for Jira calls. Defaults to on (secure). Set
@@ -225,7 +228,10 @@ def get_credentials():
 # Jira API  (cached 5 min)
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
+def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str, fields: str):
+    # `fields` is deliberately an argument (not just the JIRA_FIELDS global):
+    # st.cache_data keys on arguments, so changing the field list busts cached
+    # results instead of serving stale issues that lack the new fields.
     jql = (
         f"filter = {FILTER_ID}"
         f' AND created >= "{from_date}"'
@@ -237,7 +243,7 @@ def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
  
     while True:
         progress.caption(f"⏳ Fetching tickets… {len(all_issues)} loaded")
-        body = {"jql": jql, "fields": JIRA_FIELDS.split(","), "maxResults": 100}
+        body = {"jql": jql, "fields": fields.split(","), "maxResults": 100}
         if next_token:
             body["nextPageToken"] = next_token
  
@@ -317,6 +323,10 @@ def _compute_sla(i):
         }
     return {"available": False}
  
+# People accessors: the logic lives in jira_users.py so tests exercise this very code.
+def get_assignee(i): return person_from_user(i["fields"].get("assignee"))
+def get_reporter(i): return person_from_user(i["fields"].get("reporter"))
+
 def get_ym(i):
     dt = parse_dt(i["fields"].get("created", ""))
     if not dt: return ""
@@ -456,8 +466,36 @@ if not email or not token:
  
  
 # ─────────────────────────────────────────────────────────────────────────────
-# Sidebar
+# Year Wrapped  →  full-screen, Spotify-Wrapped-style story for the whole team.
+# Runs BEFORE the dashboard's date-range fetch: the story loads its own full
+# calendar year (Jan 1 → min(Dec 31, today)) and then st.stop()s, so none of the
+# dashboard below is drawn while story mode is active. Logic lives in wrapped.py.
 # ─────────────────────────────────────────────────────────────────────────────
+WRAPPED_ACC = {
+    "is_retained": is_retained, "is_done": is_done, "get_squad": get_squad,
+    "get_issue_tag": get_issue_tag, "get_sla": get_sla, "parse_dt": parse_dt,
+    "hours_between": hours_between, "fmt_hours": fmt_hours,
+    "get_assignee": get_assignee, "get_reporter": get_reporter,
+}
+WRAPPED_PALETTE = {
+    "dark": C_PURPLE_DARK, "medium": C_PURPLE_MID, "main": C_PURPLE_MAIN,
+    "light": C_PURPLE_LT, "magenta": C_MAGENTA, "magenta_lt": C_MAGENTA_LT,
+    "green": C_GREEN, "green_dark": C_GREEN_DARK, "bg": C_BG,
+}
+
+def open_wrapped():
+    st.session_state.wrapped_open  = True
+    st.session_state.wrapped_year  = st.session_state.wrapped_year_sel
+    st.session_state.wrapped_idx   = 0
+    st.session_state.wrapped_present = False      # every new story starts non-present
+    st.session_state.pop("wrapped_stats", None)   # re-fetch / recompute on every open
+
+def close_wrapped():
+    st.session_state.wrapped_open = False
+    st.session_state.wrapped_present = False
+
+this_year = datetime.today().year
+
 with st.sidebar:
     st.markdown(
         f'<div style="padding:16px 0 8px">'
@@ -467,11 +505,64 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     st.divider()
+    st.markdown(f'<div style="font-size:11px;font-weight:700;color:{C_PURPLE_MID};text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Year Wrapped</div>', unsafe_allow_html=True)
+    st.selectbox("Year", [this_year, this_year - 1, this_year - 2],
+                 key="wrapped_year_sel", label_visibility="collapsed")
+    st.button("🎁  Open Wrapped", key="wrapped_open_btn", on_click=open_wrapped, use_container_width=True)
+    st.divider()
+
+# Streamlit drops the state of widgets that are not rendered in a run. Story mode
+# stops before the dashboard's widgets exist, so re-assign each of their keys to
+# keep their values alive across Open → Close. Keys are looked up by prefix
+# (all dashboard widget keys; the ones with {fk} are suffixed by the filter epoch).
+DASHBOARD_KEY_PREFIXES = (
+    "date_range",                       # sidebar date range
+    "proj_", "team_", "sq_", "tag_", "mo_",   # sidebar multiselect filters
+    "fs_", "ft_", "fl_", "fq_",         # table filters
+    "rep_",                             # Monthly Report Generator widgets
+    "cf_",                              # chart click-selection state (+ its *__applied dedup keys)
+)
+
+def keep_dashboard_state():
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(DASHBOARD_KEY_PREFIXES):
+            st.session_state[k] = st.session_state[k]
+
+if st.session_state.get("wrapped_open"):
+    keep_dashboard_state()
+    w_year  = st.session_state.get("wrapped_year", this_year)
+    w_stats = st.session_state.get("wrapped_stats")
+    if w_stats is None or w_stats["year"] != w_year:
+        w_today = datetime.today().date()
+        w_to    = min(datetime(w_year, 12, 31).date(), w_today)
+        w_error = None
+        with st.spinner(f"Loading your {w_year} from Jira…"):
+            try:
+                w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token, JIRA_FIELDS)
+                w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
+            except requests.HTTPError as e:
+                w_error = f"Jira API error while loading Wrapped data: {e}"
+            except Exception as e:
+                w_error = f"Error while loading Wrapped data: {e}"
+        if w_error:
+            st.error(w_error)
+            st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)
+            st.stop()
+        st.session_state.wrapped_stats = w_stats
+    wrapped.render_story(w_stats, palette=WRAPPED_PALETTE, on_close=close_wrapped)
+    st.stop()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Sidebar
+# ─────────────────────────────────────────────────────────────────────────────
+with st.sidebar:
     st.markdown(f'<div style="font-size:11px;font-weight:700;color:{C_PURPLE_MID};text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Date range</div>', unsafe_allow_html=True)
  
     today        = datetime.today().date()
     default_from = (datetime.today() - timedelta(days=90)).date()
-    date_range   = st.date_input("", value=(default_from, today), max_value=today, label_visibility="collapsed")
+    date_range   = st.date_input("", value=(default_from, today), max_value=today, label_visibility="collapsed",
+                                 key="date_range")
  
     if len(date_range) != 2:
         st.warning("Select a start and end date.")
@@ -482,7 +573,7 @@ with st.sidebar:
  
     with st.spinner("Loading from Jira…"):
         try:
-            issues = fetch_all_issues(from_date, to_date, email, token)
+            issues = fetch_all_issues(from_date, to_date, email, token, JIRA_FIELDS)
         except requests.HTTPError as e:
             st.error(f"Jira API error: {e}")
             st.stop()
@@ -1268,7 +1359,7 @@ else:
                     start_ym = shift_ym(report_ym, 2)
                     from_date = f"{start_ym}-01"
                     to_date   = f"{report_ym}-{calendar.monthrange(ry, rm)[1]:02d}"
-                    report_issues = fetch_all_issues(from_date, to_date, email, token)
+                    report_issues = fetch_all_issues(from_date, to_date, email, token, JIRA_FIELDS)
                     decks = build_decks_data(
                         report_issues, report_ym, months_avail, datetime.now().strftime("%d %b %Y"),
                         group_by=gmode, only_entities=(set(chosen) if chosen else None),

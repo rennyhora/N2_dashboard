@@ -1,0 +1,612 @@
+"""Unit tests for wrapped.py (stats computation + HTML card builders)."""
+
+import re
+import unittest
+from datetime import date
+from unittest import mock
+
+import wrapped_fixtures as fx
+import wrapped
+
+
+def compute(issues, year=fx.YEAR, today=fx.TODAY):
+    return wrapped.compute_wrapped(issues, year, fx.ACC, today=today)
+
+
+class ComputeStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.s = compute(fx.sample_issues())
+
+    def test_total_and_year_filtering(self):
+        self.assertEqual(self.s["total"], 5)  # F (2024), G (2026) and created-less H excluded
+        self.assertEqual(self.s["done"], 3)
+        self.assertFalse(self.s["partial"])
+        self.assertEqual(self.s["months_elapsed"], 12)
+        self.assertAlmostEqual(self.s["avg_per_month"], 5 / 12)
+
+    def test_other_years_never_leak_into_rankings(self):
+        names = {x["name"] for x in self.s["squads"]} | {x["name"] for x in self.s["tags"]}
+        for leaked in ("Old-Squad", "New-Squad", "No-Date-Squad", "Old Tag"):
+            self.assertNotIn(leaked, names)
+
+    def test_monthly_and_busiest_month(self):
+        self.assertEqual(self.s["monthly"], [0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+        self.assertEqual(self.s["busiest_month"], {"index": 3, "name": "March", "count": 3})
+
+    def test_busiest_weekday(self):
+        self.assertEqual(self.s["weekdays"], [3, 0, 2, 0, 0, 0, 0])
+        self.assertEqual(self.s["busiest_weekday"], {"index": 0, "name": "Monday", "count": 3})
+
+    def test_retention(self):
+        self.assertEqual(self.s["retention"], {"retained": 3, "escalated": 2, "rate": 60})
+
+    def test_resolution(self):
+        r = self.s["resolution"]
+        self.assertEqual(r["resolved_n"], 3)
+        self.assertAlmostEqual(r["median_hours"], 24)
+        self.assertAlmostEqual(r["fastest_hours"], 2)
+        self.assertEqual(r["median_label"], "1.0d")
+        self.assertEqual(r["fastest_label"], "2h")
+
+    def test_sla(self):
+        self.assertEqual(self.s["sla"], {"available_n": 3, "breached": 1, "met": 2, "compliance": 67})
+
+    def test_tags_and_squads_tie_break_by_name(self):
+        self.assertEqual([t["name"] for t in self.s["tags"]],
+                         ["Access Problem", "Billing Issue", "Unknown"])
+        self.assertEqual(self.s["tags"][0]["count"], 2)
+        self.assertEqual(self.s["tags"][0]["share"], 40)
+        self.assertEqual([q["name"] for q in self.s["squads"]],
+                         ["DOTS-Alpha", "Growth-Beta", "Unknown"])
+        self.assertEqual([q["unknown"] for q in self.s["squads"]], [False, False, True])
+
+    def test_squads_limited_to_top_five(self):
+        issues = [fx.issue(f"K{n}", "2025-02-02T10:00:00.000+0000", squad=f"Squad-{n}")
+                  for n in range(8)]
+        self.assertEqual(len(compute(issues)["squads"]), wrapped.TOP_SQUADS)
+
+    def test_unknown_can_rank_first_and_is_flagged(self):
+        issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
+        issues.append(fx.issue("N", "2025-02-02T10:00:00.000+0000", squad="Real-Squad"))
+        top = compute(issues)["squads"][0]
+        self.assertEqual((top["name"], top["unknown"], top["count"]), ("Unknown", True, 3))
+
+    def test_ties_are_deterministic_regardless_of_input_order(self):
+        # Feb and May tie (1 each); Tuesday 2025-02-04 and Friday 2025-05-09 tie.
+        a = fx.issue("a", "2025-05-09T10:00:00.000+0000", squad="Zeta", tag="T_Z")
+        b = fx.issue("b", "2025-02-04T10:00:00.000+0000", squad="Alpha", tag="T_A")
+        s1, s2 = compute([a, b]), compute([b, a])
+        self.assertEqual(s1, s2)
+        self.assertEqual(s1["busiest_month"]["name"], "February")
+        self.assertEqual(s1["busiest_weekday"]["name"], "Tuesday")
+        self.assertEqual(s1["squads"][0]["name"], "Alpha")
+        self.assertEqual(s1["tags"][0]["name"], "T A")
+
+
+class DegenerateInputTests(unittest.TestCase):
+    def test_empty_year(self):
+        for issues in ([], None, [fx.issue("X", "2020-01-01T00:00:00.000+0000")]):
+            s = compute(issues)
+            self.assertEqual(s["total"], 0)
+            self.assertIsNone(s["busiest_month"])
+            self.assertIsNone(s["busiest_weekday"])
+            self.assertEqual(s["retention"], {"retained": 0, "escalated": 0, "rate": 0})
+            self.assertEqual(s["squads"], [])
+            self.assertEqual(s["tags"], [])
+            self.assertEqual(s["monthly"], [0] * 12)
+
+    def test_no_sla_data(self):
+        issues = [fx.issue("N", "2025-04-01T10:00:00.000+0000", squad="S")]
+        sla = compute(issues)["sla"]
+        self.assertIsNone(sla["compliance"])
+        self.assertEqual(sla["available_n"], 0)
+
+    def test_no_resolved_tickets(self):
+        issues = [fx.issue("N", "2025-04-01T10:00:00.000+0000", squad="S")]
+        r = compute(issues)["resolution"]
+        self.assertEqual(r["resolved_n"], 0)
+        self.assertIsNone(r["median_hours"])
+        self.assertIsNone(r["fastest_hours"])
+        self.assertEqual(r["median_label"], "—")
+
+    def test_negative_resolution_times_are_ignored(self):
+        bad = fx.issue("N", "2025-04-02T10:00:00.000+0000", "2025-04-01T10:00:00.000+0000", done=True)
+        self.assertEqual(compute([bad])["resolution"]["resolved_n"], 0)
+
+    def test_current_year_is_partial(self):
+        issues = [fx.issue("N", "2026-02-01T10:00:00.000+0000")]
+        s = compute(issues, year=2026, today=date(2026, 6, 15))
+        self.assertTrue(s["partial"])
+        self.assertEqual(s["months_elapsed"], 6)
+        self.assertAlmostEqual(s["avg_per_month"], 1 / 6)
+
+    def test_month_and_weekday_use_the_offset_jira_returns(self):
+        # 22:00 at -03:00 on Mon 2025-03-31 is already April 1st in UTC; like
+        # app.get_ym we keep the ticket's own offset, so it stays in March/Monday.
+        s = compute([fx.issue("N", "2025-03-31T22:00:00.000-0300")])
+        self.assertEqual(s["monthly"][2], 1)
+        self.assertEqual(s["monthly"][3], 0)
+        self.assertEqual(s["weekdays"][0], 1)   # Monday
+        self.assertEqual(s["weekdays"][1], 0)
+
+    def test_months_elapsed_counts_current_month_in_progress(self):
+        # Known approximation: the in-progress month counts as a full month.
+        for today, months in ((date(2026, 1, 5), 1), (date(2026, 6, 15), 6), (date(2026, 11, 30), 11)):
+            s = compute([], year=2026, today=today)
+            self.assertTrue(s["partial"])
+            self.assertEqual(s["months_elapsed"], months)
+
+    def test_today_is_dec_31_counts_as_complete_year(self):
+        s = compute([fx.issue("N", "2025-12-31T10:00:00.000+0000")], year=2025, today=date(2025, 12, 31))
+        self.assertFalse(s["partial"])
+        self.assertEqual(s["months_elapsed"], 12)
+        self.assertAlmostEqual(s["avg_per_month"], 1 / 12)
+        s = compute([], year=2025, today=date(2025, 12, 30))
+        self.assertTrue(s["partial"])
+        self.assertEqual(s["months_elapsed"], 12)
+
+    def test_malformed_created_raises_so_the_caller_can_report_it(self):
+        with self.assertRaises(ValueError):
+            compute([fx.issue("N", "not-a-date")])
+
+    def test_accessors_may_be_an_object(self):
+        class Acc:
+            pass
+        acc = Acc()
+        for name, fn in fx.ACC.items():
+            setattr(acc, name, fn)
+        s = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, acc, today=fx.TODAY)
+        self.assertEqual(s["total"], 5)
+
+
+class CardHtmlTests(unittest.TestCase):
+    def fixtures(self):
+        yield "sample", compute(fx.sample_issues())
+        yield "empty", compute([])
+        yield "partial", compute([fx.issue("N", "2026-02-01T10:00:00.000+0000")],
+                                 year=2026, today=date(2026, 6, 15))
+        yield "no-sla-no-resolved", compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
+
+    def test_card_count(self):
+        self.assertEqual(wrapped.CARD_COUNT, 12)
+        self.assertEqual(len(wrapped.CARD_BUILDERS), wrapped.CARD_COUNT)
+        order = [b.__name__ for b in wrapped.CARD_BUILDERS]
+        self.assertEqual(order[7:11], ["card_squads", "card_escalation_target",
+                                       "card_top_reporter", "card_weekday"])
+        self.assertEqual(order[-1], "card_recap")
+
+    def test_every_builder_returns_html_for_every_fixture(self):
+        for label, stats in self.fixtures():
+            for idx in range(wrapped.CARD_COUNT):
+                out = wrapped.render_card(idx, stats)
+                self.assertIsInstance(out, str, (label, idx))
+                self.assertTrue(out.strip(), (label, idx))
+                self.assertIn(f'data-card="{idx + 1}"', out)
+                self.assertIn(f"{idx + 1} / {wrapped.CARD_COUNT}", out)
+            self.assertTrue(wrapped.card_empty(stats).strip())
+
+    def test_html_has_no_blank_lines_or_newlines(self):
+        # Streamlit's markdown parser would break the block on a blank line.
+        for _, stats in self.fixtures():
+            for idx in range(wrapped.CARD_COUNT):
+                self.assertNotIn("\n", wrapped.render_card(idx, stats))
+
+    def test_render_card_clamps_index(self):
+        stats = compute(fx.sample_issues())
+        self.assertEqual(wrapped.render_card(-5, stats), wrapped.render_card(0, stats))
+        self.assertEqual(wrapped.render_card(99, stats),
+                         wrapped.render_card(wrapped.CARD_COUNT - 1, stats))
+
+    def test_sample_content(self):
+        s = compute(fx.sample_issues())
+        self.assertIn("Your 2025", wrapped.render_card(0, s))
+        self.assertIn(">5<", wrapped.render_card(1, s))
+        self.assertIn("March", wrapped.render_card(2, s))
+        self.assertIn("60%", wrapped.render_card(3, s))
+        self.assertIn("1.0d", wrapped.render_card(4, s))
+        self.assertIn("2h", wrapped.render_card(4, s))
+        self.assertIn("67%", wrapped.render_card(5, s))
+        self.assertIn("Access Problem", wrapped.render_card(6, s))
+        self.assertIn("DOTS-Alpha", wrapped.render_card(7, s))
+        self.assertIn("Robin Fakename", wrapped.render_card(8, s))       # escalation target
+        self.assertIn("Ada Testperson", wrapped.render_card(9, s))       # top reporter
+        self.assertIn("Mondays", wrapped.render_card(10, s))
+        self.assertIn("here's to 2026", wrapped.render_card(11, s))
+
+    def test_unknown_squad_is_labelled(self):
+        issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
+        out = wrapped.card_squads(compute(issues))
+        self.assertIn("Unknown", out)
+        self.assertIn("no squad set on ticket", out)
+
+    def test_unknown_tag_is_labelled(self):
+        issues = [fx.issue("U", "2025-02-02T10:00:00.000+0000", squad="S")]
+        self.assertIn("no tag set", wrapped.card_tag(compute(issues)))
+
+    def test_fallback_text(self):
+        s = compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
+        self.assertIn("No SLA data", wrapped.card_sla(s))
+        self.assertIn("No resolved tickets", wrapped.card_resolution(s))
+        empty = compute([])
+        self.assertIn("No tickets yet", wrapped.card_busiest_month(empty))
+        self.assertIn("Nothing to wrap for 2025", wrapped.card_empty(empty))
+
+    def test_partial_year_wording(self):
+        s = compute([fx.issue("N", "2026-02-01T10:00:00.000+0000")], year=2026, today=date(2026, 6, 15))
+        self.assertIn("so far in 2026", wrapped.card_total(s))
+        self.assertIn("rest of 2026", wrapped.card_recap(s))
+
+    def test_malicious_names_are_escaped(self):
+        evil = "<script>alert(1)</script>"
+        issues = [fx.issue("X", "2025-02-02T10:00:00.000+0000", squad=evil, tag="<img src=x onerror=1>")]
+        s = compute(issues)
+        for idx in range(wrapped.CARD_COUNT):
+            out = wrapped.render_card(idx, s)
+            self.assertNotIn("<script>", out)
+            self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", wrapped.card_squads(s))
+        self.assertIn("&lt;script&gt;", wrapped.card_recap(s))  # top squad on the recap
+        self.assertIn("&lt;img", wrapped.card_tag(s))
+
+    def test_custom_palette_is_used(self):
+        out = wrapped.render_card(1, compute(fx.sample_issues()), palette={"magenta": "#123456"})
+        self.assertIn("#123456", out)
+
+    def test_story_css_has_keyframes_and_width(self):
+        css = wrapped.story_css()
+        self.assertIn("@keyframes", css)
+        self.assertIn("760px", css)
+        self.assertIn("min-height: 70vh", css)
+        self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+
+DEFAULT_IGNORED = ("Infra SVC Salesforce Dispatcher",)   # service account, not a person
+DISPATCHER = fx.user("acc-dispatch", "Infra SVC Salesforce Dispatcher")
+
+
+def person_issue(key, assignee=None, reporter=None, retained=False, created="2025-05-05T10:00:00.000+0000"):
+    return fx.issue(key, created, retained=retained, squad="Sq", assignee=assignee, reporter=reporter)
+
+
+class PeopleStatsTests(unittest.TestCase):
+    def esc(self, issues, **kw):
+        return compute(issues, **kw)["escalation_targets"]
+
+    def rep(self, issues, **kw):
+        return compute(issues, **kw)["top_reporters"]
+
+    def test_sample_fixture(self):
+        s = compute(fx.sample_issues())
+        et, tr = s["escalation_targets"], s["top_reporters"]
+        self.assertEqual((et["escalated_total"], et["unassigned"], et["ignored"]), (2, 1, 0))
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in et["people"]],
+                         [("Robin Fakename", 1, 50)])
+        self.assertEqual((tr["tickets"], tr["no_reporter"], tr["app_reporters"]), (5, 1, 1))
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in tr["people"]],
+                         [("Ada Testperson", 2, 40), ("Bo Placeholder", 1, 20)])
+
+    def test_escalation_only_counts_escalated_tickets(self):
+        issues = [person_issue("a", assignee=fx.ADA, retained=True),
+                  person_issue("b", assignee=fx.BO, retained=False),
+                  person_issue("c", assignee=fx.BO, retained=False)]
+        et = self.esc(issues)
+        self.assertEqual(et["escalated_total"], 2)
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in et["people"]], [("Bo Placeholder", 2, 100)])
+
+    def test_unassigned_escalations_are_excluded_but_counted(self):
+        issues = [person_issue("a", assignee=fx.ADA), person_issue("b"), person_issue("c")]
+        et = self.esc(issues)
+        self.assertEqual(et["unassigned"], 2)
+        self.assertEqual(et["escalated_total"], 3)
+        self.assertEqual(et["people"][0]["share"], 33)          # of ALL escalated tickets
+
+    def test_app_reporters_are_excluded_but_counted(self):
+        issues = [person_issue("a", reporter=fx.BOT), person_issue("b", reporter=fx.BOT),
+                  person_issue("c", reporter=fx.ADA)]
+        tr = self.rep(issues)
+        self.assertEqual(tr["app_reporters"], 2)
+        self.assertEqual([p["name"] for p in tr["people"]], ["Ada Testperson"])
+        self.assertEqual(tr["people"][0]["share"], 33)          # of ALL tickets
+
+    def test_reporters_cover_all_tickets_retained_or_not(self):
+        issues = [person_issue("a", reporter=fx.ADA, retained=True),
+                  person_issue("b", reporter=fx.ADA, retained=False)]
+        self.assertEqual(self.rep(issues)["people"][0]["count"], 2)
+
+    def test_same_display_name_different_accounts_are_not_merged(self):
+        twin1 = fx.user("acc-t1", "Sam Duplicate")
+        twin2 = fx.user("acc-t2", "Sam Duplicate")
+        issues = [person_issue("a", reporter=twin1), person_issue("b", reporter=twin1),
+                  person_issue("c", reporter=twin2)]
+        people = self.rep(issues)["people"]
+        self.assertEqual([(p["id"], p["name"], p["count"]) for p in people],
+                         [("acc-t1", "Sam Duplicate", 2), ("acc-t2", "Sam Duplicate", 1)])
+
+    def test_same_account_with_two_display_names_is_one_person(self):
+        renamed = fx.user("acc-ada", "Ada Renamed")
+        issues = [person_issue("a", reporter=fx.ADA), person_issue("b", reporter=renamed)]
+        people = self.rep(issues)["people"]
+        self.assertEqual(len(people), 1)
+        self.assertEqual(people[0]["count"], 2)
+
+    def test_ties_are_deterministic_count_desc_then_name_asc(self):
+        zed, amy, mid = fx.user("z", "Zed Fake"), fx.user("a", "Amy Fake"), fx.user("m", "Mid Fake")
+        issues = [person_issue("1", reporter=zed), person_issue("2", reporter=amy),
+                  person_issue("3", reporter=mid), person_issue("4", reporter=mid)]
+        a = [p["name"] for p in self.rep(issues)["people"]]
+        b = [p["name"] for p in self.rep(list(reversed(issues)))["people"]]
+        self.assertEqual(a, ["Mid Fake", "Amy Fake", "Zed Fake"])
+        self.assertEqual(a, b)
+
+    def test_top_five_only(self):
+        issues = [person_issue(str(n), reporter=fx.user(f"id{n}", f"Person {n:02d}")) for n in range(8)]
+        self.assertEqual(len(self.rep(issues)["people"]), wrapped.TOP_PEOPLE)
+
+    def test_ignored_people_are_excluded_case_insensitively_from_both_rankings(self):
+        issues = [person_issue("a", assignee=fx.ROBIN, reporter=fx.ADA),
+                  person_issue("b", assignee=fx.BO, reporter=fx.BO)]
+        with mock.patch.object(wrapped, "IGNORED_PEOPLE", ("robin FAKENAME", "ada testperson")):
+            s = compute(issues)
+        self.assertEqual([p["name"] for p in s["escalation_targets"]["people"]], ["Bo Placeholder"])
+        self.assertEqual(s["escalation_targets"]["ignored"], 1)
+        self.assertEqual([p["name"] for p in s["top_reporters"]["people"]], ["Bo Placeholder"])
+        self.assertEqual(s["top_reporters"]["ignored"], 1)
+        self.assertEqual(wrapped.IGNORED_PEOPLE, DEFAULT_IGNORED)  # patching is undone
+
+    def test_default_ignored_people_is_the_salesforce_dispatcher(self):
+        self.assertEqual(wrapped.IGNORED_PEOPLE, DEFAULT_IGNORED)
+
+    def test_dispatcher_is_excluded_from_both_rankings_in_any_case_or_spacing(self):
+        variants = [fx.user("d1", "infra svc salesforce dispatcher"),
+                    fx.user("d2", "  INFRA   SVC Salesforce   Dispatcher "),
+                    DISPATCHER]
+        issues = [person_issue(f"d{n}", assignee=v, reporter=v) for n, v in enumerate(variants)]
+        issues += [person_issue("a", assignee=fx.ADA, reporter=fx.ADA)]
+        s = compute(issues)
+        for ranking in (s["escalation_targets"]["people"], s["top_reporters"]["people"]):
+            self.assertEqual([p["name"] for p in ranking], ["Ada Testperson"])
+        self.assertEqual(s["escalation_targets"]["ignored"], 3)
+        self.assertEqual(s["top_reporters"]["ignored"], 3)
+        # not double counted as unassigned / no reporter / app account
+        self.assertEqual(s["escalation_targets"]["unassigned"], 0)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 0)
+        self.assertEqual(s["top_reporters"]["app_reporters"], 0)
+        # still part of the denominators: Ada is 1 of 4 tickets
+        self.assertEqual(s["top_reporters"]["people"][0]["share"], 25)
+
+    def test_true_number_one_shows_when_the_dispatcher_would_have_won(self):
+        issues = [person_issue(f"d{n}", reporter=DISPATCHER) for n in range(5)]
+        issues += [person_issue("a", reporter=fx.ADA), person_issue("a2", reporter=fx.ADA),
+                   person_issue("b", reporter=fx.BO)]
+        top = self.rep(issues)["people"]
+        self.assertEqual([(p["name"], p["count"]) for p in top], [("Ada Testperson", 2), ("Bo Placeholder", 1)])
+        with mock.patch.object(wrapped, "IGNORED_PEOPLE", ()):          # without the ignore list
+            self.assertEqual(self.rep(issues)["people"][0]["name"], DISPATCHER["displayName"])
+
+    def test_app_and_ignored_exclusions_are_not_double_counted(self):
+        app_dispatcher = fx.user("acc-d-app", "Infra SVC Salesforce Dispatcher", app=True)
+        issues = [person_issue("1", reporter=app_dispatcher),     # both app AND ignored -> app only
+                  person_issue("2", reporter=DISPATCHER),         # ignored only
+                  person_issue("3", reporter=fx.BOT),             # app only
+                  person_issue("4", reporter=fx.ADA)]
+        tr = self.rep(issues)
+        self.assertEqual((tr["app_reporters"], tr["ignored"], tr["no_reporter"]), (2, 1, 0))
+        self.assertEqual(tr["app_reporters"] + tr["ignored"] + sum(p["count"] for p in tr["people"]), 4)
+
+    def test_reporter_footnote_counts_automation_tickets_without_naming_the_account(self):
+        issues = [person_issue("1", reporter=DISPATCHER), person_issue("2", reporter=DISPATCHER),
+                  person_issue("3", reporter=fx.BOT), person_issue("4", reporter=fx.ADA)]
+        out = wrapped.card_top_reporter(compute(issues))
+        self.assertIn("3 automation tickets not ranked", out)
+        self.assertNotIn("Dispatcher", out)
+        self.assertNotIn("Fake Automation", out)
+
+    def test_escalation_footnote_counts_ignored_assignees(self):
+        issues = [person_issue("1", assignee=DISPATCHER), person_issue("2", assignee=fx.ADA),
+                  person_issue("3")]
+        out = wrapped.card_escalation_target(compute(issues))
+        self.assertIn("1 automation ticket not ranked", out)
+        self.assertIn("1 escalated ticket with no assignee not ranked", out)
+        self.assertNotIn("Dispatcher", out)
+
+    def test_app_assignees_are_not_escalation_partners(self):
+        bot = fx.user("acc-bot2", "Fake Dispatch Bot", app=True)
+        issues = [person_issue("1", assignee=bot), person_issue("2", assignee=bot),
+                  person_issue("3", assignee=fx.ADA)]
+        et = self.esc(issues)
+        self.assertEqual([p["name"] for p in et["people"]], ["Ada Testperson"])
+        self.assertEqual((et["app_assignees"], et["unassigned"], et["ignored"]), (2, 0, 0))
+        self.assertEqual(et["people"][0]["share"], 33)            # of ALL escalated tickets
+        out = wrapped.card_escalation_target(compute(issues))
+        self.assertIn("2 automation tickets not ranked", out)
+        self.assertNotIn("Fake Dispatch Bot", out)
+
+    def test_all_escalations_ignored_or_app_fallback_has_no_zero_counts(self):
+        bot = fx.user("acc-bot3", "Fake Dispatch Bot", app=True)
+        issues = [person_issue("1", assignee=bot), person_issue("2", assignee=DISPATCHER)]
+        s = compute(issues)
+        out = wrapped.card_escalation_target(s)
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertIn("No named assignee on escalations", out)
+        self.assertIn("None of the 2 escalated tickets went to a named person", out)
+        self.assertNotIn("0 escalated", out)
+        self.assertNotIn("had no assignee yet", out)
+
+    def test_blank_or_whitespace_names_are_unnamed_not_ranked_by_id(self):
+        blank = {"accountId": "acc-secret-id-123", "displayName": "   \n  ", "accountType": "atlassian"}
+        issues = [person_issue("1", assignee=blank, reporter=blank),
+                  person_issue("2", assignee=fx.ADA, reporter=fx.ADA)]
+        s = compute(issues)
+        self.assertEqual(s["escalation_targets"]["unassigned"], 1)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        for card in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("acc-secret-id-123", card)
+
+    def test_names_with_newlines_are_collapsed_to_one_line(self):
+        messy = fx.user("acc-messy", "Casey\n\n  Madeup\r\nPerson ")
+        s = compute([person_issue("1", assignee=messy, reporter=messy)])
+        self.assertEqual(s["top_reporters"]["people"][0]["name"], "Casey Madeup Person")
+        for card in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("\n", card)
+            self.assertIn("Casey Madeup Person", card)
+
+    def test_wrapped_person_requires_a_name(self):
+        acc = dict(fx.ACC, get_reporter=lambda i: {"id": "only-an-id", "name": "  ", "is_app": False})
+        s = wrapped.compute_wrapped([person_issue("1")], fx.YEAR, acc, today=fx.TODAY)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        self.assertEqual(s["top_reporters"]["people"], [])
+
+    def test_no_escalations_and_no_reporter_data_fall_back_gracefully(self):
+        issues = [person_issue("a", retained=True)]             # nobody assigned, no reporter
+        s = compute(issues)
+        self.assertEqual(s["escalation_targets"]["escalated_total"], 0)
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        self.assertEqual(s["top_reporters"]["people"], [])
+        self.assertIn("No escalations", wrapped.card_escalation_target(s))
+        self.assertIn("No named reporters", wrapped.card_top_reporter(s))
+
+    def test_all_escalations_unassigned_fallback(self):
+        s = compute([person_issue("a"), person_issue("b")])
+        out = wrapped.card_escalation_target(s)
+        self.assertIn("No named assignee", out)
+        self.assertIn("None of the 2 escalated tickets went to a named person", out)
+        self.assertNotIn("0 escalated", out)
+
+    def test_missing_accessors_do_not_raise(self):
+        acc = {k: v for k, v in fx.ACC.items() if k not in ("get_assignee", "get_reporter")}
+        s = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, acc, today=fx.TODAY)
+        self.assertFalse(s["escalation_targets"]["available"])
+        self.assertFalse(s["top_reporters"]["available"])
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertIn("No assignee data", wrapped.card_escalation_target(s))
+        self.assertIn("No reporter data", wrapped.card_top_reporter(s))
+        self.assertEqual(s["total"], 5)                          # rest of the stats unaffected
+
+    def test_card_content_and_footnotes(self):
+        s = compute(fx.sample_issues())
+        a, b = wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)
+        self.assertIn("Robin Fakename", a)
+        self.assertIn("most-called escalation partner", a)
+        self.assertIn("1 escalated ticket with no assignee not ranked", a)
+        self.assertIn("Ada Testperson", b)
+        self.assertIn("keeps the queue interesting", b)
+        self.assertIn("1 automation ticket not ranked", b)
+        self.assertIn("1 ticket with no reporter not ranked", b)
+        self.assertIn("Bo Placeholder", b)                       # rank 2 row
+
+    def test_long_names_are_clamped_not_truncated_in_html(self):
+        long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
+        out = wrapped.card_top_reporter(compute([person_issue("a", reporter=long)]))
+        self.assertIn(long["displayName"].strip(), out)          # full name in the HTML
+        self.assertIn("wr-clamp2", out)                          # CSS clamps it to two lines
+
+    def test_malicious_display_names_are_escaped(self):
+        evil = fx.user("acc-x", "<script>alert(1)</script>")
+        evil2 = fx.user("acc-y", '"><img src=x onerror=alert(1)>')
+        s = compute([person_issue("a", assignee=evil, reporter=evil),
+                     person_issue("b", assignee=evil2, reporter=evil2)])
+        for out in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("<script>", out)
+            self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", wrapped.card_top_reporter(s))
+        self.assertIn("&lt;img", wrapped.card_top_reporter(s))
+
+
+class PresentationAssetsTests(unittest.TestCase):
+    """JS cannot run here, so assert on the script's content and the CSS strings."""
+
+    def test_keys_js_maps_expected_keys(self):
+        js = wrapped.KEYS_JS
+        for key in ("ArrowRight", "ArrowDown", "PageDown", "Enter", '" "',
+                    "ArrowLeft", "ArrowUp", "PageUp", "Escape"):
+            self.assertIn(key, js)
+
+    def test_keys_js_targets_the_story_buttons(self):
+        js = wrapped.KEYS_JS
+        for key in ("wrapped_next", "wrapped_back", "wrapped_exit_present"):
+            self.assertIn(key, js)
+        self.assertIn("st-key-", js)                 # preferred lookup
+        self.assertIn("textContent", js)             # text fallback
+
+    def test_keys_js_dedupes_and_guards(self):
+        js = wrapped.KEYS_JS
+        self.assertIn("parent.__wrappedKeys", js)
+        self.assertEqual(js.count("removeEventListener"), 3)   # keydown + keyup + click
+        self.assertEqual(js.count("addEventListener"), 3)
+        self.assertIn('".wr-card"', js)              # inert once the story is gone
+        for guard in ("ctrlKey", "metaKey", "altKey", "isContentEditable", "textarea", "select"):
+            self.assertIn(guard, js)
+        self.assertIn("preventDefault", js)
+        self.assertIn("stopPropagation", js)
+        self.assertIn("blur()", js)
+        self.assertIn("keyup", js)
+        self.assertIn("e.repeat", js)
+
+    def test_keys_js_is_wrapped_in_try_catch(self):
+        js = wrapped.KEYS_JS
+        self.assertTrue(js.lstrip().startswith("<script>") and js.rstrip().endswith("</script>"))
+        self.assertGreaterEqual(js.count("catch (err)"), 3)
+
+    def test_present_css_hides_chrome_and_scales_up(self):
+        css = wrapped.present_css()
+        for sel in ('[data-testid="stSidebar"]', '[data-testid="stSidebarCollapsedControl"]',
+                    '[data-testid="collapsedControl"]', "header", '[data-testid="stToolbar"]',
+                    '[data-testid="stMainBlockContainer"]', ".block-container"):
+            self.assertIn(sel, css)
+        self.assertIn("display: none", css)
+        self.assertIn("min(1560px, 97vw)", css)
+        self.assertIn("max-width: 760px", wrapped.story_css())     # normal story width unchanged
+        self.assertIn("100vh", css)
+        self.assertIn("clamp(", css)
+        self.assertIn("@keyframes wr-hint", css)
+        self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+    def test_present_css_layout_budget(self):
+        # Guards the numbers measured in headless Chrome (1920x1080, 1366x768,
+        # 1280x720); it does NOT prove rendering. If you change the reserve,
+        # re-measure in a browser: card + controls row must fit the viewport.
+        css = wrapped.present_css()
+        self.assertEqual(wrapped.PRESENT_RESERVE_PX, 128)
+        self.assertIn("height: calc(100vh - 128px)", css)
+        self.assertIn("box-sizing: border-box", css)
+        self.assertIn("@media (max-height: 960px)", css)
+        self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 960)
+        self.assertIn("grid-template-columns: repeat(3, 1fr)", css)   # compact recap grid
+        self.assertIn("@media (min-height: 1200px) and (min-width: 2200px)", css)   # 2560x1440 scale-up
+        self.assertIn("-webkit-line-clamp: 2", css)                   # long names can't blow up tiles
+        self.assertIn('[data-testid="stVerticalBlock"] { gap: 8px', css)
+        self.assertEqual(css.count("{"), css.count("}"))               # balanced braces
+
+    def test_keys_js_leaves_enter_and_space_to_focused_buttons(self):
+        js = wrapped.KEYS_JS
+        # String-level only: this checks the script TEXT. The behaviour was
+        # verified separately by driving real input events in headless Chrome.
+        self.assertIn("function isButton", js)
+        self.assertIn("function keyboardFocusedButton", js)
+        self.assertIn('e.key === "Enter"', js)
+        self.assertIn("keyboardFocusedButton(doc.activeElement)", js)
+        # the button guard must come before the key -> action mapping
+        self.assertLess(js.index("keyboardFocusedButton(doc.activeElement)"),
+                        js.index('if (NEXT[e.key]) return "next"'))
+
+    def test_keys_js_defers_only_for_keyboard_focus_and_blurs_after_mouse(self):
+        # String-level only (JS is not executed here).
+        js = wrapped.KEYS_JS
+        self.assertIn(':focus-visible', js)                      # keyboard focus only
+        self.assertIn("catch (err) {\n        return false;", js)  # unsupported -> treat as mouse focus
+        self.assertIn("isButton(el) && el.matches", js)
+        self.assertIn("e.detail", js)                            # real mouse click
+        self.assertIn(".blur()", js)
+        self.assertIn('addEventListener("click"', js)
+        self.assertIn('removeEventListener("click"', js)         # click listener is deduped too
+        self.assertEqual(js.count("removeEventListener"), 3)
+        self.assertEqual(js.count("addEventListener"), 3)
+
+    def test_hint_text(self):
+        self.assertIn("Esc to exit", wrapped.HINT_HTML)
+        self.assertIn("Space", wrapped.HINT_HTML)
+
+
+if __name__ == "__main__":
+    unittest.main()

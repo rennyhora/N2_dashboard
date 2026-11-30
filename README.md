@@ -63,6 +63,60 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ---
 
+## Year Wrapped
+
+A Spotify-Wrapped-style story of the whole N2 team's year: twelve full-screen cards
+(intro, total tickets, busiest month, retention rate, resolution speed, SLA
+compliance, top issue tag, top squads, who we asked for help the most, who opens
+the most Jira, busiest weekday, and a closing recap).
+
+The two people cards are defined as follows:
+- **Who we asked for help the most:** the *assignee* of tickets N2 escalated
+  (tickets not retained by N2), ranked by count; the share is of all escalated
+  tickets of the year.
+- **Who opens the most Jira:** the *reporter* over all tickets of the year; the
+  share is of all tickets.
+- People are grouped by Jira account (two people with the same display name stay
+  separate). Unassigned tickets (or ones whose person has no display name) and
+  Jira integrations/automation accounts (account type "app", as reporter or as
+  assignee) are not ranked, and the card footnote says how many.
+  `IGNORED_PEOPLE` in `wrapped.py` lists display names (case- and
+  whitespace-insensitive) excluded from both rankings. It defaults to
+  `("Infra SVC Salesforce Dispatcher",)`, a Salesforce-to-Jira automation that
+  creates tickets and would otherwise always be #1 reporter. The card footnotes
+  say how many automation tickets were excluded.
+
+- **Open it:** in the sidebar, pick a year (the current year or one of the two
+  before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
+- **Navigate:** **Next →** / **← Back** buttons (keyboard keys also work, see below), and **✕ Close** to return to the dashboard.
+- **Present mode:** click **🖥️ Present** under the card to hide the sidebar and
+  Streamlit chrome and scale the card to fill the screen, up to ~1560px wide (for a projector). Leave
+  with **Exit present** or **Esc**; **Close** also leaves it.
+- **Keys / clicker:** Next = →, ↓, Space, Page Down, Enter. Back = ←, ↑, Page Up.
+  Esc = exit present mode. A presentation clicker that sends these keys works.
+  Enter/Space on a focused button press that button; use arrows or Page Up/Down
+  with a clicker. Key control is best-effort (a small script clicks the on-screen
+  buttons), so the buttons always remain as a fallback.
+- **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
+  current year, so wording is "so far"), independent of the sidebar date range
+  and filters. It always covers all squads and teams.
+- **Code:** `wrapped.py` holds the stats computation and card rendering (no
+  dependency on `app.py`); `app.py` only wires the sidebar entry and story mode.
+
+---
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Uses the standard library only. The Streamlit smoke tests in
+`tests/test_wrapped_ui.py` are skipped automatically if Streamlit's `AppTest`
+isn't available.
+
+---
+
 ## Updating the dashboard
 
 1. Edit `app.py` in VSCode
@@ -76,6 +130,10 @@ They'll be prompted to log in with their Google account before accessing the app
 ```
 cx-n2-dashboard/
 ├── app.py              # Main dashboard
+├── report.py           # Monthly .pptx report builder (no Streamlit dependency)
+├── wrapped.py          # Year Wrapped: stats computation + story cards
+├── jira_users.py       # Jira user object -> person (used by app.py and the tests)
+├── tests/              # unittest suite (python -m unittest discover -s tests)
 ├── requirements.txt    # Python dependencies
 ├── .env.example        # Template for local credentials
 ├── .gitignore          # Keeps secrets out of git
