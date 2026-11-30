@@ -35,11 +35,13 @@ def _button_labels(at):
 
 @unittest.skipIf(AppTest is None, "streamlit.testing.v1.AppTest unavailable")
 class RenderStorySmokeTests(unittest.TestCase):
-    def _app(self, stats):
+    def _app(self, stats, **state):
         import os
         at = AppTest.from_function(_story_app, default_timeout=30)
         at.session_state["_root"] = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         at.session_state["_stats"] = stats
+        for k, v in state.items():
+            at.session_state[k] = v
         return at.run()
 
     def test_renders_with_nav_buttons_and_no_exception(self):
@@ -111,8 +113,15 @@ class RenderStorySmokeTests(unittest.TestCase):
         self.assertIn("100vh", self._css(at))
 
     def test_empty_year_ignores_present_mode(self):
-        at = self._app(wrapped.compute_wrapped([], fx.YEAR, fx.ACC, today=fx.TODAY))
-        self.assertNotIn("wrapped_present_btn", [b.key for b in at.button])
+        # wrapped_present is already True (e.g. left over from a previous story):
+        # an empty year must still render its friendly card, without present CSS.
+        at = self._app(wrapped.compute_wrapped([], fx.YEAR, fx.ACC, today=fx.TODAY),
+                       wrapped_present=True)
+        self.assertFalse(at.exception, at.exception)
+        self.assertNotIn("Present mode: hide sidebar", self._css(at))
+        self.assertNotIn("wr-hint", "".join(m.value for m in at.markdown))
+        self.assertIn("Nothing to wrap for 2025", self._card(at))
+        self.assertEqual([b.key for b in at.button], ["wrapped_close"])
 
     def test_empty_year_shows_friendly_card_and_only_close(self):
         at = self._app(wrapped.compute_wrapped([], fx.YEAR, fx.ACC, today=fx.TODAY))

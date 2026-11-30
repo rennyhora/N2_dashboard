@@ -572,9 +572,11 @@ def story_css():
 #  * Dedupe: every rerun re-creates the iframe and re-runs this script, so the
 #    previous listeners (stored on window.parent) are removed before new ones
 #    are added; otherwise one key press would advance several cards.
-#  * Space/Enter on a focused button would activate it natively AND via us, so
-#    keydown and keyup are preventDefault()ed and stopped, and the button is
-#    blurred after our click.
+#  * Handled keys are preventDefault()ed and stopped on keydown AND keyup (so
+#    Space can't also click a focused control natively), and the focused element
+#    is blurred after our click.
+#  * Enter/Space on a focused button are left alone (that button does its own
+#    job); arrows, PageUp/PageDown and Esc work regardless of focus.
 #  * Inert when no `.wr-card` is on the page (after Close) and when focus is in
 #    a text field or a ctrl/meta/alt modifier is held.
 #  * Buttons are found via the `st-key-<key>` class (Streamlit >= 1.39), falling
@@ -598,12 +600,19 @@ KEYS_JS = """<script>
       parent.__wrappedKeys = null;
     }
 
+    function isButton(el) {
+      return !!(el && el.tagName && el.tagName.toLowerCase() === "button");
+    }
+
     function actionFor(e) {
       if (e.ctrlKey || e.metaKey || e.altKey) return null;
       if (!doc.querySelector(".wr-card")) return null;
       var t = e.target;
       var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
       if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return null;
+      // Enter/Space on a focused button must press THAT button (native activation).
+      if ((e.key === "Enter" || e.key === " " || e.key === "Spacebar") &&
+          (isButton(t) || isButton(doc.activeElement))) return null;
       if (NEXT[e.key]) return "next";
       if (BACK[e.key]) return "back";
       if (e.key === "Escape" || e.key === "Esc") return "exit";
@@ -652,6 +661,14 @@ KEYS_JS = """<script>
 </script>"""
 
 
+# Vertical space (px) present mode reserves around the card: container padding,
+# the 8px gaps between the story's (mostly zero-height) Streamlit elements, the
+# ~40px controls row and a few px of slack. Measured in headless Chrome at
+# 1920x1080, 1366x768 and 1280x720 (see tests/test_wrapped.py for the guard).
+PRESENT_RESERVE_PX = 128
+PRESENT_SHORT_VIEWPORT_PX = 800   # below this height the compact rules apply
+
+
 def present_css():
     """Extra CSS for presentation mode: hide Streamlit chrome, fill the screen."""
     return """<style>
@@ -660,42 +677,56 @@ def present_css():
   [data-testid="collapsedControl"], [data-testid="stHeader"], header,
   [data-testid="stToolbar"] { display: none !important; }
   [data-testid="stMainBlockContainer"], .block-container {
-      max-width: min(1200px, 94vw) !important; padding: 1.5vh 0 1vh !important;
+      max-width: min(1200px, 94vw) !important; padding: 8px 0 0 !important;
   }
-  .wr-card { min-height: calc(100vh - 120px); padding: clamp(24px, 4vh, 56px) clamp(28px, 4vw, 72px); }
-  .wr-card .wr-eyebrow, .wr-card .wr-count { font-size: clamp(14px, 1.5vw, 24px); }
-  .wr-card .wr-emoji { font-size: clamp(64px, 10vh, 140px); }
-  .wr-card .wr-hero { font-size: clamp(96px, min(22vw, 34vh), 300px); }
-  .wr-card .wr-hero-text { font-size: clamp(56px, min(11vw, 17vh), 160px); }
-  .wr-card .wr-hero-md { font-size: clamp(44px, min(8.5vw, 13vh), 110px); }
-  .wr-card .wr-title { font-size: clamp(24px, 3.2vw, 56px); }
-  .wr-card .wr-title-lg { font-size: clamp(28px, 3.6vw, 64px); }
-  .wr-card .wr-sub { font-size: clamp(18px, 2.2vw, 36px); }
-  .wr-card .wr-dim { font-size: clamp(14px, 1.6vw, 26px); }
-  .wr-card .wr-chip { font-size: clamp(12px, 1.3vw, 20px); }
-  .wr-card .wr-bars { height: clamp(140px, 26vh, 340px); gap: clamp(6px, 1vw, 16px); }
-  .wr-card .wr-bar-col span { font-size: clamp(12px, 1.4vw, 22px); }
-  .wr-card .wr-list li { font-size: clamp(18px, 2.2vw, 36px); }
-  .wr-card .wr-rank-n { font-size: clamp(30px, 4vw, 64px); width: clamp(28px, 4vw, 64px); }
-  .wr-card .wr-rank-name { font-size: clamp(18px, 2.2vw, 36px); }
-  .wr-card .wr-rank-track { height: clamp(10px, 1.6vh, 20px); }
-  .wr-card .wr-rank-count { font-size: clamp(22px, 2.8vw, 46px); }
-  .wr-card .wr-rank-count small { font-size: clamp(12px, 1.3vw, 20px); }
-  .wr-card .wr-tile b { font-size: clamp(30px, 4.4vw, 76px); }
-  .wr-card .wr-tile span { font-size: clamp(12px, 1.3vw, 20px); }
-  .wr-card .wr-dot { width: clamp(7px, .9vw, 14px); height: clamp(7px, .9vw, 14px); }
+  [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] { gap: 8px !important; }
+  /* Fixed-height card: the controls row below it always stays on screen */
+  .wr-card { height: calc(100vh - %(reserve)spx); min-height: 0; margin-bottom: 16px; padding: clamp(16px, 3vh, 48px) clamp(24px, 4vw, 72px); }
+  .wr-card .wr-eyebrow, .wr-card .wr-count { font-size: clamp(13px, min(1.5vw, 2.6vh), 24px); }
+  .wr-card .wr-emoji { font-size: clamp(56px, 9vh, 130px); }
+  .wr-card .wr-hero { font-size: clamp(80px, min(20vw, 30vh), 280px); }
+  .wr-card .wr-hero-text { font-size: clamp(48px, min(10vw, 15vh), 150px); }
+  .wr-card .wr-hero-md { font-size: clamp(40px, min(8vw, 12vh), 104px); }
+  .wr-card .wr-title { font-size: clamp(20px, min(3vw, 4.6vh), 54px); }
+  .wr-card .wr-title-lg { font-size: clamp(24px, min(3.4vw, 5.2vh), 62px); }
+  .wr-card .wr-sub { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
+  .wr-card .wr-dim { font-size: clamp(13px, min(1.5vw, 2.4vh), 24px); }
+  .wr-card .wr-chip { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
+  .wr-card .wr-bars { height: clamp(120px, 24vh, 320px); gap: clamp(6px, 1vw, 16px); }
+  .wr-card .wr-bar-col span { font-size: clamp(11px, min(1.3vw, 2vh), 21px); }
+  .wr-card .wr-list li { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
+  .wr-card .wr-rank-n { font-size: clamp(26px, min(3.8vw, 5.6vh), 60px); width: clamp(26px, 3.8vw, 60px); }
+  .wr-card .wr-rank-name { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
+  .wr-card .wr-rank-track { height: clamp(8px, 1.4vh, 18px); }
+  .wr-card .wr-rank-count { font-size: clamp(20px, min(2.6vw, 4vh), 44px); }
+  .wr-card .wr-rank-count small { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
+  .wr-card .wr-grid { grid-template-columns: repeat(3, 1fr); gap: clamp(8px, 1.4vh, 16px); }
+  .wr-card .wr-tile { padding: clamp(8px, 1.6vh, 18px) clamp(10px, 1.2vw, 18px); }
+  .wr-card .wr-tile b { font-size: clamp(22px, min(3vw, 5vh), 56px); line-height: 1.1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .wr-card .wr-tile span { font-size: clamp(10px, min(1.1vw, 1.8vh), 18px); }
+  .wr-card .wr-dot { width: clamp(6px, .8vw, 13px); height: clamp(6px, .8vw, 13px); }
+  /* Short screens (laptops, 720p projectors): tighten the vertical rhythm */
+  @media (max-height: %(short)spx) {
+    .wr-card .wr-body { gap: 8px; padding: 6px 0; }
+    .wr-card .wr-hero { font-size: clamp(72px, min(18vw, 27vh), 240px); }
+    .wr-card .wr-hero-text { font-size: clamp(44px, min(9vw, 13vh), 120px); }
+    .wr-card .wr-bars { height: clamp(100px, 20vh, 200px); }
+    .wr-card .wr-list li { padding: 5px 0; }
+    .wr-card .wr-tile b { font-size: clamp(20px, min(2.6vw, 4.2vh), 40px); }
+    .wr-card .wr-tile { padding: 8px 12px; }
+  }
   /* Unobtrusive "Exit present" control */
   .st-key-wrapped_exit_present button { opacity: .4; font-size: 12px; min-height: 0; transition: opacity .2s; }
   .st-key-wrapped_exit_present button:hover { opacity: 1; }
   /* Key hint: fades out after a few seconds (CSS only) */
   .wr-hint {
-      position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 1000;
+      position: fixed; left: 50%%; bottom: 14px; transform: translateX(-50%%); z-index: 1000;
       padding: 6px 16px; border-radius: 999px; font: 600 13px Inter, -apple-system, sans-serif;
       background: rgba(27,19,64,.78); color: #FBF8EC; pointer-events: none;
       animation: wr-hint 6s ease-out forwards;
   }
-  @keyframes wr-hint { 0%, 70% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
-</style>"""
+  @keyframes wr-hint { 0%%, 70%% { opacity: 1; } 100%% { opacity: 0; visibility: hidden; } }
+</style>""" % {"reserve": PRESENT_RESERVE_PX, "short": PRESENT_SHORT_VIEWPORT_PX}
 
 
 HINT_HTML = '<div class="wr-hint">← → / Space to navigate · Esc to exit</div>'

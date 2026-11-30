@@ -77,8 +77,9 @@ top issue tag, top squads, busiest weekday, and a closing recap).
   with **Exit present** or **Esc**; **Close** also leaves it.
 - **Keys / clicker:** Next = →, ↓, Space, Page Down, Enter. Back = ←, ↑, Page Up.
   Esc = exit present mode. A presentation clicker that sends these keys works.
-  Key control is best-effort (a small script clicks the on-screen buttons), so the
-  buttons always remain as a fallback.
+  Enter/Space on a focused button press that button; use arrows or Page Up/Down
+  with a clicker. Key control is best-effort (a small script clicks the on-screen
+  buttons), so the buttons always remain as a fallback.
 - **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
   current year, so wording is "so far"), independent of the sidebar date range
   and filters. It always covers all squads and teams.

@@ -300,6 +300,29 @@ class PresentationAssetsTests(unittest.TestCase):
         self.assertIn("@keyframes wr-hint", css)
         self.assertEqual(css.count("<style>"), css.count("</style>"))
 
+    def test_present_css_layout_budget(self):
+        # Guards the numbers measured in headless Chrome (1920x1080, 1366x768,
+        # 1280x720); it does NOT prove rendering. If you change the reserve,
+        # re-measure in a browser: card + controls row must fit the viewport.
+        css = wrapped.present_css()
+        self.assertEqual(wrapped.PRESENT_RESERVE_PX, 128)
+        self.assertIn("height: calc(100vh - 128px)", css)
+        self.assertGreaterEqual(wrapped.PRESENT_RESERVE_PX, 120)   # padding+gaps+controls+slack
+        self.assertIn("@media (max-height: 800px)", css)
+        self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 800)
+        self.assertIn("grid-template-columns: repeat(3, 1fr)", css)   # compact recap grid
+        self.assertIn("-webkit-line-clamp: 2", css)                   # long names can't blow up tiles
+        self.assertIn('[data-testid="stVerticalBlock"] { gap: 8px', css)
+        self.assertEqual(css.count("{"), css.count("}"))               # balanced braces
+
+    def test_keys_js_leaves_enter_and_space_to_focused_buttons(self):
+        js = wrapped.KEYS_JS
+        self.assertIn("function isButton", js)
+        self.assertIn('e.key === "Enter"', js)
+        self.assertIn("isButton(doc.activeElement)", js)
+        # the button guard must come before the key -> action mapping
+        self.assertLess(js.index("isButton(doc.activeElement)"), js.index('if (NEXT[e.key]) return "next"'))
+
     def test_hint_text(self):
         self.assertIn("Esc to exit", wrapped.HINT_HTML)
         self.assertIn("Space", wrapped.HINT_HTML)
