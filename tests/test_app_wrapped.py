@@ -11,6 +11,7 @@ from datetime import date, datetime
 from unittest import mock
 
 import wrapped_fixtures as fx
+import wrapped
 
 try:
     import requests
@@ -47,13 +48,21 @@ class AppWrappedTests(unittest.TestCase):
         dotenv.start()
         self.addCleanup(dotenv.stop)
 
-    def _post(self, issues=None, error=None):
+    def _post(self, issues=None, error=None, prior=None, prior_error=None):
+        """Fake Jira. `prior` answers queries for the prior year (created >= "<year-1>-01-01"):
+        by default the same issues as the current year; `prior_error` makes only those fail."""
         issues = fx.sample_issues() if issues is None else issues
+        year = str(datetime.today().year)
 
         def fake_post(url, **kw):
-            self.jql.append(kw["json"]["jql"])
+            jql = kw["json"]["jql"]
+            self.jql.append(jql)
             if error:
                 raise error
+            if f'created >= "{int(year) - 1}-01-01"' in jql and (prior is not None or prior_error):
+                if prior_error:
+                    raise prior_error
+                return _Resp(prior)
             return _Resp(issues)
 
         p = mock.patch("requests.post", fake_post)
@@ -113,7 +122,6 @@ class AppWrappedTests(unittest.TestCase):
         self.assertFalse(at.session_state["wrapped_present"])
 
     def test_requests_include_reporter_and_story_walks_all_cards(self):
-        import wrapped
         bodies = []
 
         def fake_post(url, **kw):
@@ -129,12 +137,13 @@ class AppWrappedTests(unittest.TestCase):
         at.button(key="wrapped_open_btn").click().run()
         self.assertIn("reporter", bodies[-1]["fields"])           # story fetch
         self.assertIn("assignee", bodies[-1]["fields"])
-        for step in range(1, wrapped.CARD_COUNT):
+        n = wrapped.card_count(at.session_state["wrapped_stats"])
+        for step in range(1, n):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
             self.assertEqual(at.session_state["wrapped_idx"], step)
         self.assertTrue(at.button(key="wrapped_next").disabled)
-        self.assertEqual(wrapped.CARD_COUNT, 12)
+        self.assertEqual(n, 13)       # the fake answers the prior year too, so the YoY card is in
 
     def test_real_jira_accessors_drive_the_people_cards(self):
         """Fake Jira response -> app.get_assignee/get_reporter (the REAL code) -> cards 9/10."""
@@ -178,6 +187,71 @@ class AppWrappedTests(unittest.TestCase):
             self.assertNotIn("acc-raw-id-999", html_)             # raw accountId never shown
         self.assertLess(rep.index("Ada Testperson"), rep.index("Bo Placeholder"))   # hero + ranking
 
+    def _open_story(self):
+        at = self._app().run()
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def test_yoy_fetches_the_same_dates_one_year_earlier_with_the_same_fields(self):
+        bodies = []
+
+        def fake_post(url, **kw):
+            bodies.append(kw["json"])
+            return _Resp(fx.sample_issues())
+
+        p = mock.patch("requests.post", fake_post)
+        p.start()
+        self.addCleanup(p.stop)
+        at = self._app().run()
+        bodies.clear()
+        at.button(key="wrapped_open_btn").click().run()
+        today = datetime.today().date()
+        jqls = [b["jql"] for b in bodies]
+        self.assertEqual(len(jqls), 2)                               # current year + prior year
+        self.assertIn(f'created >= "{today.year}-01-01"', jqls[0])
+        self.assertIn(f'created <= "{today} 23:59"', jqls[0])
+        self.assertIn(f'created >= "{today.year - 1}-01-01"', jqls[1])
+        self.assertIn(f'created <= "{today.year - 1}-{today.month:02d}-{today.day:02d} 23:59"', jqls[1])
+        self.assertEqual(bodies[0]["fields"], bodies[1]["fields"])   # same JIRA_FIELDS
+        self.assertIn("customfield_17153", bodies[1]["fields"])
+
+    def test_story_has_a_yoy_card_when_last_year_has_data(self):
+        self._post(prior=[fx.issue("L1", f"{datetime.today().year - 1}-02-02T10:00:00.000+0000", squad="S")])
+        at = self._open_story()
+        stats = at.session_state["wrapped_stats"]
+        self.assertTrue(stats["yoy"]["usable"])
+        self.assertIn("yoy", wrapped.card_sequence(stats))
+        at.button(key="wrapped_next").click().run()      # total
+        at.button(key="wrapped_next").click().run()      # the YoY card, right after total
+        card = next(m.value for m in at.markdown if 'class="wr-card"' in m.value)
+        self.assertIn("Compared to last year", card)
+        self.assertIn("vs the same days in", card)
+
+    def test_failing_prior_year_fetch_skips_the_card_but_keeps_the_story(self):
+        self._post(prior_error=requests.HTTPError("prior boom"))
+        at = self._open_story()
+        self.assertEqual(len(at.error), 0)                           # no error page
+        stats = at.session_state["wrapped_stats"]
+        self.assertIsNone(stats["yoy"])
+        self.assertEqual(wrapped.card_count(stats), 12)
+        for _ in range(11):
+            at.button(key="wrapped_next").click().run()
+            self.assertFalse(at.exception, at.exception)
+        self.assertTrue(at.button(key="wrapped_next").disabled)
+
+    def test_empty_prior_year_skips_the_card(self):
+        self._post(prior=[])
+        at = self._open_story()
+        self.assertFalse(at.session_state["wrapped_stats"]["yoy"]["usable"])
+        self.assertEqual(wrapped.card_count(at.session_state["wrapped_stats"]), 12)
+
+    def test_malformed_prior_year_data_skips_the_card_not_the_story(self):
+        self._post(prior=[fx.issue("BAD", "not-a-date", squad="S")])
+        at = self._open_story()
+        self.assertEqual(len(at.error), 0)
+        self.assertIsNone(at.session_state["wrapped_stats"]["yoy"])
+
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()
         at = self._app().run()
@@ -191,7 +265,7 @@ class AppWrappedTests(unittest.TestCase):
         this_year = datetime.today().year
         at.button(key="wrapped_open_btn").click().run()
         self.assertEqual(at.session_state["wrapped_year"], this_year)
-        self.assertIn(f'created >= "{this_year}-01-01"', self.jql[-1])
+        self.assertTrue(any(f'created >= "{this_year}-01-01"' in q for q in self.jql))
         at.button(key="wrapped_close").click().run()
 
         at.selectbox(key="wrapped_year_sel").set_value(this_year - 1)
@@ -199,8 +273,11 @@ class AppWrappedTests(unittest.TestCase):
         self.assertFalse(at.exception, at.exception)
         self.assertEqual(at.session_state["wrapped_year"], this_year - 1)
         self.assertEqual(at.session_state["wrapped_idx"], 0)
-        self.assertIn(f'created >= "{this_year - 1}-01-01"', self.jql[-1])
-        self.assertIn(f'created <= "{this_year - 1}-12-31 23:59"', self.jql[-1])
+        self.assertTrue(any(f'created >= "{this_year - 1}-01-01"' in q
+                            and f'created <= "{this_year - 1}-12-31 23:59"' in q for q in self.jql))
+        # the comparison year (this_year - 2) is the same dates, a year earlier
+        self.assertTrue(any(f'created >= "{this_year - 2}-01-01"' in q
+                            and f'created <= "{this_year - 2}-12-31 23:59"' in q for q in self.jql))
 
     def test_fetch_error_shows_error_and_close_button(self):
         self._post(error=requests.HTTPError("boom"))

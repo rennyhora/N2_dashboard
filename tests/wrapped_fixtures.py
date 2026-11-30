@@ -166,3 +166,35 @@ def sample_issues():
         issue("G", "2026-01-01T00:00:00.000+0000", None, squad="New-Squad"),
         issue("H", None, None, squad="No-Date-Squad"),
     ]
+
+
+# Prior-year fixture for the year-over-year card, evaluated for year 2024 with
+# today = date(2024, 12, 31) (the same dates as a completed 2025):
+#   total 4; retained P1, P2, P4 = 3 -> 75%; top tag Billing Issue (3)
+#   resolved hours P1=48, P2=72, P4=24 -> median 48h ("2.0d")
+# Against sample_issues() (total 5, 60%, median 24h, top tag Access Problem) that is:
+#   volume +25% (+1), retention -15 pp, median -50% (faster), new #1 tag.
+PRIOR_YEAR = 2024
+PRIOR_TODAY = date(2024, 12, 31)
+
+
+def prior_issues():
+    return [
+        issue("P1", "2024-02-05T10:00:00.000+0000", "2024-02-07T10:00:00.000+0000",
+              done=True, retained=True, squad="DOTS-Alpha", tag="Billing_Issue"),
+        issue("P2", "2024-02-06T10:00:00.000+0000", "2024-02-09T10:00:00.000+0000",
+              done=True, retained=True, squad="DOTS-Alpha", tag="Billing_Issue"),
+        issue("P3", "2024-08-01T10:00:00.000+0000", None,
+              done=False, retained=False, squad="Growth-Beta", tag="Billing_Issue"),
+        issue("P4", "2024-09-09T10:00:00.000+0000", "2024-09-10T10:00:00.000+0000",
+              done=True, retained=True, squad="Growth-Beta", tag="Access_Problem"),
+    ]
+
+
+def stats_with_yoy():
+    """sample_issues() stats for 2025 with the YoY block attached (13 cards)."""
+    import wrapped
+    cur = wrapped.compute_wrapped(sample_issues(), YEAR, ACC, today=TODAY)
+    prev = wrapped.compute_wrapped(prior_issues(), PRIOR_YEAR, ACC, today=PRIOR_TODAY)
+    cur["yoy"] = wrapped.compute_yoy(cur, prev)
+    return cur

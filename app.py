@@ -536,7 +536,7 @@ if st.session_state.get("wrapped_open"):
         w_today = datetime.today().date()
         w_to    = min(datetime(w_year, 12, 31).date(), w_today)
         w_error = None
-        with st.spinner(f"Loading your {w_year} from Jira…"):
+        with st.spinner(f"Loading your {w_year} and {w_year - 1} (for the comparison) from Jira…"):
             try:
                 w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token, JIRA_FIELDS)
                 w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
@@ -544,6 +544,17 @@ if st.session_state.get("wrapped_open"):
                 w_error = f"Jira API error while loading Wrapped data: {e}"
             except Exception as e:
                 w_error = f"Error while loading Wrapped data: {e}"
+            if not w_error:
+                # Year-over-year: the SAME dates one year earlier. A failure here must
+                # never break the story: the comparison card is simply skipped.
+                try:
+                    p_from, p_to, p_today = wrapped.prior_year_window(w_year, w_today)
+                    p_issues = fetch_all_issues(str(p_from), str(p_to), email, token, JIRA_FIELDS)
+                    p_stats  = wrapped.compute_wrapped(p_issues, w_year - 1, WRAPPED_ACC, today=p_today)
+                    w_stats["yoy"] = wrapped.compute_yoy(w_stats, p_stats)
+                except Exception:
+                    w_stats["yoy"] = None
+                    st.toast(f"Couldn't load {w_year - 1} for the comparison, so that card is skipped.")
         if w_error:
             st.error(w_error)
             st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)

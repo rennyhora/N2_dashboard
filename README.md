@@ -65,10 +65,30 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ## Year Wrapped
 
-A Spotify-Wrapped-style story of the whole N2 team's year: twelve full-screen cards
-(intro, total tickets, busiest month, retention rate, resolution speed, SLA
-compliance, top issue tag, top squads, who we asked for help the most, who opens
-the most Jira, Day of Chaos, and a closing recap).
+A Spotify-Wrapped-style story of the whole N2 team's year: up to thirteen
+full-screen cards (intro, total tickets, compared to last year, busiest month,
+retention rate, resolution speed, SLA compliance, top issue tag, top squads, who we
+asked for help the most, who opens the most Jira, Day of Chaos, and a closing
+recap). The number of cards is **variable**: a card whose data is missing is
+skipped (today only "Compared to last year"), and the "n / N" counter, the
+progress dots and the Next/Back bounds follow the real sequence.
+(`wrapped.card_sequence(stats)` / `card_count(stats)` are the source of truth.)
+
+- **Compared to last year** sits right after the total card. It compares the year
+  with the **same dates one year earlier**: a completed year against the whole
+  previous year, a year in progress (Jan 1 to today's month/day) against Jan 1 to the
+  same month/day a year before (Feb 29 falls back to Feb 28). The hero is the change in
+  ticket volume in % with an arrow, in a deliberately neutral colour scheme (more
+  tickets is neither good nor bad); the tiles show the retention-rate change in
+  percentage points, the median resolution time change in % (faster/slower) and the
+  top issue tag (flagged "New #1 issue tag" when it changed). Percentages are
+  whole numbers, and are left out when last year's value is 0 or missing.
+  It costs a **second Jira request** (the loading spinner says so) with the same
+  fields. If that request fails, or last year has no tickets, the card is
+  skipped and the rest of the story works as usual (a small toast says so on a
+  failure). **It depends on the saved Jira filter** (`FILTER_ID` in `app.py`):
+  if the filter did not describe last year the same way (different squads, labels
+  or fields then), the comparison is only as good as that filter.
 
 - **Total tickets** shows "one ticket every X", from 24/7 elapsed time: the period
   is Jan 1 00:00 to the end of the year (a completed year) or to the end of today

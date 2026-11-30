@@ -162,6 +162,7 @@ class DegenerateInputTests(unittest.TestCase):
 class CardHtmlTests(unittest.TestCase):
     def fixtures(self):
         yield "sample", compute(fx.sample_issues())
+        yield "sample-yoy", fx.stats_with_yoy()
         yield "empty", compute([])
         yield "partial", compute([fx.issue("N", "2026-02-01T10:00:00.000+0000")],
                                  year=2026, today=date(2026, 6, 15))
@@ -171,35 +172,59 @@ class CardHtmlTests(unittest.TestCase):
         self.assertEqual(wrapped._esc("a\n\n  b\r\nc"), "a b c")
         self.assertEqual(wrapped._esc("<b>&\"'"), "&lt;b&gt;&amp;&quot;&#x27;")
 
-    def test_card_count(self):
-        self.assertEqual(wrapped.CARD_COUNT, 12)
-        self.assertEqual(len(wrapped.CARD_BUILDERS), wrapped.CARD_COUNT)
-        order = [b.__name__ for b in wrapped.CARD_BUILDERS]
-        self.assertEqual(order[7:11], ["card_squads", "card_escalation_target",
-                                       "card_top_reporter", "card_chaos"])
-        self.assertEqual(order[-1], "card_recap")
+    def test_card_sequence_without_yoy(self):
+        s = compute(fx.sample_issues())
+        self.assertEqual(wrapped.card_sequence(s), [
+            "intro", "total", "month", "retention", "resolution", "sla", "tag",
+            "squads", "escalation", "reporter", "chaos", "recap"])
+        self.assertEqual(wrapped.card_count(s), 12)
+
+    def test_card_sequence_with_yoy_puts_it_right_after_total(self):
+        s = fx.stats_with_yoy()
+        self.assertEqual(wrapped.card_sequence(s), [
+            "intro", "total", "yoy", "month", "retention", "resolution", "sla", "tag",
+            "squads", "escalation", "reporter", "chaos", "recap"])
+        self.assertEqual(wrapped.card_count(s), 13)
+        self.assertEqual(len(wrapped.CARD_BUILDERS), len(wrapped.CARD_ORDER))
+        self.assertEqual(wrapped.CARD_ORDER[-1], "recap")
+
+    def test_unusable_yoy_is_skipped(self):
+        s = compute(fx.sample_issues())
+        for yoy in (None, {}, {"usable": False}):
+            s["yoy"] = yoy
+            self.assertNotIn("yoy", wrapped.card_sequence(s))
+            self.assertEqual(wrapped.card_count(s), 12)
+
+    def test_counter_and_dots_follow_the_real_sequence(self):
+        for s, n in ((compute(fx.sample_issues()), 12), (fx.stats_with_yoy(), 13)):
+            for idx in range(n):
+                out = wrapped.render_card(idx, s)
+                self.assertIn(f'data-card="{idx + 1}"', out)
+                self.assertIn(f"{idx + 1} / {n}", out)
+                self.assertEqual(out.count('<i class="wr-dot'), n)
+                self.assertEqual(out.count("wr-dot-on"), idx + 1)
 
     def test_every_builder_returns_html_for_every_fixture(self):
         for label, stats in self.fixtures():
-            for idx in range(wrapped.CARD_COUNT):
+            for idx in range(wrapped.card_count(stats)):
                 out = wrapped.render_card(idx, stats)
                 self.assertIsInstance(out, str, (label, idx))
                 self.assertTrue(out.strip(), (label, idx))
                 self.assertIn(f'data-card="{idx + 1}"', out)
-                self.assertIn(f"{idx + 1} / {wrapped.CARD_COUNT}", out)
+                self.assertIn(f"{idx + 1} / {wrapped.card_count(stats)}", out)
             self.assertTrue(wrapped.card_empty(stats).strip())
 
     def test_html_has_no_blank_lines_or_newlines(self):
         # Streamlit's markdown parser would break the block on a blank line.
         for _, stats in self.fixtures():
-            for idx in range(wrapped.CARD_COUNT):
+            for idx in range(wrapped.card_count(stats)):
                 self.assertNotIn("\n", wrapped.render_card(idx, stats))
 
     def test_render_card_clamps_index(self):
         stats = compute(fx.sample_issues())
         self.assertEqual(wrapped.render_card(-5, stats), wrapped.render_card(0, stats))
         self.assertEqual(wrapped.render_card(99, stats),
-                         wrapped.render_card(wrapped.CARD_COUNT - 1, stats))
+                         wrapped.render_card(wrapped.card_count(stats) - 1, stats))
 
     def test_sample_content(self):
         s = compute(fx.sample_issues())
@@ -247,7 +272,7 @@ class CardHtmlTests(unittest.TestCase):
         evil = "<script>alert(1)</script>"
         issues = [fx.issue("X", "2025-02-02T10:00:00.000+0000", squad=evil, tag="<img src=x onerror=1>")]
         s = compute(issues)
-        for idx in range(wrapped.CARD_COUNT):
+        for idx in range(wrapped.card_count(s)):
             out = wrapped.render_card(idx, s)
             self.assertNotIn("<script>", out)
             self.assertNotIn("<img", out)
@@ -265,6 +290,167 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("760px", css)
         self.assertIn("min-height: 70vh", css)
         self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+
+class PriorYearWindowTests(unittest.TestCase):
+    def test_completed_year_compares_full_years(self):
+        self.assertEqual(wrapped.prior_year_window(2025, date(2026, 1, 15)),
+                         (date(2024, 1, 1), date(2024, 12, 31), date(2024, 12, 31)))
+
+    def test_partial_year_uses_todays_month_and_day(self):
+        self.assertEqual(wrapped.prior_year_window(2026, date(2026, 11, 30)),
+                         (date(2025, 1, 1), date(2025, 11, 30), date(2025, 11, 30)))
+
+    def test_feb_29_falls_back_to_feb_28_in_a_non_leap_prior_year(self):
+        self.assertEqual(wrapped.prior_year_window(2028, date(2028, 2, 29))[1], date(2027, 2, 28))
+
+    def test_feb_29_in_a_leap_prior_year_is_kept(self):
+        # prior year 2024 is a leap year: today 2025-02-28 maps to Feb 28 (no shift)
+        self.assertEqual(wrapped.prior_year_window(2025, date(2025, 2, 28))[1], date(2024, 2, 28))
+
+    def test_dec_31_today_is_a_completed_year(self):
+        self.assertEqual(wrapped.prior_year_window(2026, date(2026, 12, 31))[1], date(2025, 12, 31))
+
+    def test_prior_stats_cover_exactly_the_same_number_of_days(self):
+        _, _, prev_today = wrapped.prior_year_window(2026, date(2026, 11, 30))
+        cur = compute([], year=2026, today=date(2026, 11, 30))
+        prev = compute([], year=2025, today=prev_today)
+        self.assertEqual(cur["period_days"], prev["period_days"])
+        self.assertEqual((cur["partial"], prev["partial"]), (True, True))
+        self.assertEqual(cur["period_end"], "2026-11-30")
+        self.assertEqual(prev["period_end"], "2025-11-30")
+
+
+def yoy_pair(cur_issues=None, prev_issues=None, today=fx.TODAY):
+    cur = compute(fx.sample_issues() if cur_issues is None else cur_issues, today=today)
+    prev = compute(fx.prior_issues() if prev_issues is None else prev_issues,
+                   year=fx.PRIOR_YEAR, today=fx.PRIOR_TODAY)
+    return cur, prev
+
+
+class YearOverYearTests(unittest.TestCase):
+    def test_hand_computed_fixture(self):
+        y = wrapped.compute_yoy(*yoy_pair())
+        self.assertTrue(y["usable"])
+        self.assertEqual((y["year"], y["prev_year"], y["partial"]), (2025, 2024, False))
+        self.assertEqual(y["volume"], {"cur": 5, "prev": 4, "delta": 1, "pct": 25, "direction": "up"})
+        self.assertEqual(y["retention"], {"cur": 60, "prev": 75, "delta_pp": -15})
+        r = y["resolution"]
+        self.assertEqual((r["cur_hours"], r["prev_hours"], r["pct"]), (24, 48, -50))
+        self.assertEqual(y["top_tag"], {"cur": "Access Problem", "prev": "Billing Issue", "new_top_tag": True})
+        self.assertEqual(y["window"], "Jan 1 - Dec 31")
+
+    def test_same_top_tag_is_not_new(self):
+        cur = [fx.issue("a", "2025-03-03T10:00:00.000+0000", tag="Billing_Issue")]
+        y = wrapped.compute_yoy(*yoy_pair(cur_issues=cur))
+        self.assertEqual(y["top_tag"], {"cur": "Billing Issue", "prev": "Billing Issue", "new_top_tag": False})
+
+    def test_volume_down_and_flat(self):
+        many = [fx.issue(f"M{n}", "2024-05-05T10:00:00.000+0000") for n in range(10)]
+        y = wrapped.compute_yoy(*yoy_pair(prev_issues=many))
+        self.assertEqual((y["volume"]["pct"], y["volume"]["direction"], y["volume"]["delta"]), (-50, "down", -5))
+        five = [fx.issue(f"F{n}", "2024-05-05T10:00:00.000+0000") for n in range(5)]
+        y = wrapped.compute_yoy(*yoy_pair(prev_issues=five))
+        self.assertEqual((y["volume"]["pct"], y["volume"]["direction"]), (0, "flat"))
+
+    def test_prior_zero_tickets_means_no_percentage_and_not_usable(self):
+        y = wrapped.compute_yoy(*yoy_pair(prev_issues=[]))
+        self.assertFalse(y["usable"])
+        self.assertIsNone(y["volume"]["pct"])
+        self.assertIsNone(y["resolution"]["pct"])
+        self.assertIsNone(y["top_tag"]["prev"])
+        self.assertFalse(y["top_tag"]["new_top_tag"])
+
+    def test_no_prior_data_at_all(self):
+        cur = compute(fx.sample_issues())
+        self.assertIsNone(wrapped.compute_yoy(cur, None))
+        self.assertIsNone(wrapped.compute_yoy(None, cur))
+
+    def test_current_year_without_tickets_is_not_usable(self):
+        y = wrapped.compute_yoy(*yoy_pair(cur_issues=[]))
+        self.assertFalse(y["usable"])
+        self.assertEqual(y["volume"]["pct"], -100)
+
+    def test_zero_prior_median_does_not_divide_by_zero(self):
+        instant = [fx.issue("Z", "2024-05-05T10:00:00.000+0000", "2024-05-05T10:00:00.000+0000", done=True)]
+        y = wrapped.compute_yoy(*yoy_pair(prev_issues=instant))
+        self.assertEqual(y["resolution"]["prev_hours"], 0)
+        self.assertIsNone(y["resolution"]["pct"])
+
+    def test_missing_resolution_data_gives_no_resolution_pct(self):
+        cur = [fx.issue("a", "2025-03-03T10:00:00.000+0000")]          # nothing resolved
+        y = wrapped.compute_yoy(*yoy_pair(cur_issues=cur))
+        self.assertIsNone(y["resolution"]["pct"])
+
+    def test_partial_year_window_names_the_same_dates(self):
+        today = date(2026, 11, 30)
+        cur = compute([fx.issue("a", "2026-03-03T10:00:00.000+0000")], year=2026, today=today)
+        _, _, prev_today = wrapped.prior_year_window(2026, today)
+        prev = compute([fx.issue("b", "2025-03-03T10:00:00.000+0000")], year=2025, today=prev_today)
+        y = wrapped.compute_yoy(cur, prev)
+        self.assertEqual((y["window"], y["partial"]), ("Jan 1 - Nov 30", True))
+        out = wrapped.card_yoy(dict(cur, yoy=y))
+        self.assertIn("Jan 1 - Nov 30, vs the same days in 2025", out)
+
+    def test_rounding_is_to_whole_percent(self):
+        cur = [fx.issue(f"c{n}", "2025-03-03T10:00:00.000+0000") for n in range(4)]
+        prev = [fx.issue(f"p{n}", "2024-03-03T10:00:00.000+0000") for n in range(3)]
+        y = wrapped.compute_yoy(*yoy_pair(cur_issues=cur, prev_issues=prev))
+        self.assertEqual(y["volume"]["pct"], 33)                           # 33.33...
+
+    def test_compute_yoy_does_not_mutate_its_inputs(self):
+        cur, prev = yoy_pair()
+        import copy
+        before = (copy.deepcopy(cur), copy.deepcopy(prev))
+        wrapped.compute_yoy(cur, prev)
+        self.assertEqual((cur, prev), before)
+
+
+class YoyCardTests(unittest.TestCase):
+    def card(self, **kw):
+        return wrapped.card_yoy(fx.stats_with_yoy(), **kw)
+
+    def test_content(self):
+        out = self.card()
+        self.assertIn("Compared to last year", out)
+        self.assertIn("+25%", out)
+        self.assertIn("\u2191", out)                                    # up arrow
+        self.assertIn("<b>5</b> vs <b>4</b> tickets (+1)", out)
+        self.assertIn("\u221215 pp", out)                               # real minus sign
+        self.assertIn("75% \u2192 60%", out)
+        self.assertIn("50% faster", out)
+        self.assertIn("Access Problem", out)
+        self.assertIn("New #1 issue tag", out)
+        self.assertIn("The full year 2025, vs the full year 2024", out)
+
+    def test_down_and_slower_and_same_tag_wording(self):
+        many = [fx.issue(f"M{n}", "2024-05-05T10:00:00.000+0000", "2024-05-05T20:00:00.000+0000",
+                         tag="Access_Problem") for n in range(10)]
+        cur, prev = yoy_pair(prev_issues=many)
+        cur["yoy"] = wrapped.compute_yoy(cur, prev)
+        out = wrapped.card_yoy(cur)
+        self.assertIn("\u221250%", out)
+        self.assertIn("\u2193", out)
+        self.assertIn("140% slower", out)                                # 24h vs a 10h median
+        self.assertIn("Top issue tag, same as last year", out)
+        self.assertNotIn("New #1", out)
+
+    def test_neutral_colours_no_judgement(self):
+        out = self.card()
+        for judged in ("#0C8046", "#034036", "#F2496B"):                  # green and magenta/red
+            self.assertNotIn(judged, out)
+
+    def test_unit_is_registered_right_after_total(self):
+        self.assertEqual(wrapped.CARD_ORDER[:3], ["intro", "total", "yoy"])
+
+    def test_names_are_escaped(self):
+        evil = "<script>alert(1)</script>"
+        cur = [fx.issue("a", "2025-03-03T10:00:00.000+0000", tag=evil)]
+        cur_s, prev = yoy_pair(cur_issues=cur)
+        cur_s["yoy"] = wrapped.compute_yoy(cur_s, prev)
+        out = wrapped.card_yoy(cur_s)
+        self.assertNotIn("<script>", out)
+        self.assertIn("&lt;script&gt;", out)
 
 
 class IntervalTests(unittest.TestCase):

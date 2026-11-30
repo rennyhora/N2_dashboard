@@ -58,6 +58,18 @@ def _evil_stats():
     return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
 
 
+def _evil_yoy_stats():
+    """YoY card with hostile top-tag names this year and last year."""
+    evil = "<script>alert(1)</script> *x* _y_"
+    cur = [fx.issue(f"C{n}", "2025-04-04T10:00:00.000+0000", tag=evil, squad="S") for n in range(3)]
+    prev = [fx.issue(f"V{n}", "2024-04-04T10:00:00.000+0000", tag="<img src=x>\n\nz", squad="S")
+            for n in range(2)]
+    stats = wrapped.compute_wrapped(cur, fx.YEAR, fx.ACC, today=fx.TODAY)
+    old = wrapped.compute_wrapped(prev, fx.PRIOR_YEAR, fx.ACC, today=fx.PRIOR_TODAY)
+    stats["yoy"] = wrapped.compute_yoy(stats, old)
+    return stats
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -129,8 +141,9 @@ class CommonMarkParsingTests(unittest.TestCase):
 
     def test_every_card_parses_as_raw_html(self):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
-                             ("people", _people_stats()), ("evil", _evil_stats())):
-            for idx in range(wrapped.CARD_COUNT):
+                             ("people", _people_stats()), ("evil", _evil_stats()),
+                             ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats())):
+            for idx in range(wrapped.card_count(stats)):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))
 
