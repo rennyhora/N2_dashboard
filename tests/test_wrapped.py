@@ -195,6 +195,14 @@ class CardHtmlTests(unittest.TestCase):
             self.assertNotIn("yoy", wrapped.card_sequence(s))
             self.assertEqual(wrapped.card_count(s), 13)
 
+    def test_a_builder_called_for_a_skipped_card_still_renders(self):
+        s = compute(fx.sample_issues())                 # no YoY, no word cloud
+        self.assertNotIn("yoy", wrapped.card_sequence(s))
+        out = wrapped.card_yoy(s)                       # direct call, e.g. from a test or a preview
+        self.assertIn('data-card-id="yoy"', out)
+        self.assertIn("3 / 14", out)
+        self.assertIn("2 / 13", wrapped.card_total(s))  # the real story is unaffected
+
     def test_counter_and_dots_follow_the_real_sequence(self):
         for s, n in ((compute(fx.sample_issues()), 13), (fx.stats_with_yoy(), 14)):
             for idx in range(n):

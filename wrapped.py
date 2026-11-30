@@ -589,8 +589,9 @@ _THEMES = {
 
 def _shell(stats, card_id, eyebrow, inner, p, extra_style=""):
     """Card frame. The "n / N" counter and the dots follow the story's real sequence."""
-    index = card_sequence(stats).index(card_id)
-    count = card_count(stats)
+    # A builder called directly for a card the sequence skipped still renders (counted in).
+    seq = [c for c in CARD_ORDER if c == card_id or _card_available(c, stats)]
+    index, count = seq.index(card_id), len(seq)
     stops, fg_key, accent_key = _THEMES[card_id]
     fg, accent = p[fg_key], p[accent_key]
     gradient = f'linear-gradient(145deg,{",".join(p[s] for s in stops)})'
