@@ -99,6 +99,8 @@ def compute_wrapped(issues, year, acc, today=None):
     fmt_hours     = _acc_fn(acc, "fmt_hours")
 
     partial = today < date(year, 12, 31)
+    # months_elapsed deliberately counts the in-progress month as a full month
+    # (a known approximation: avg_per_month is slightly low early in a month).
     if not partial:
         months_elapsed = 12
     elif year == today.year:
@@ -574,6 +576,8 @@ _KEYS_JS = """<script>
     }
     parent.__wrappedKeyHandler = function (e) {
       try {
+        // Stale handler (story closed, dashboard showing): do nothing.
+        if (!doc.querySelector(".wr-card")) return;
         var t = e.target;
         var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
         if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return;

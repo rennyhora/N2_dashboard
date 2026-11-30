@@ -497,27 +497,46 @@ with st.sidebar:
     st.markdown(f'<div style="font-size:11px;font-weight:700;color:{C_PURPLE_MID};text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Year Wrapped</div>', unsafe_allow_html=True)
     st.selectbox("Year", [this_year, this_year - 1, this_year - 2],
                  key="wrapped_year_sel", label_visibility="collapsed")
-    st.button("🎁  Open Wrapped", on_click=open_wrapped, use_container_width=True)
+    st.button("🎁  Open Wrapped", key="wrapped_open_btn", on_click=open_wrapped, use_container_width=True)
     st.divider()
 
+# Streamlit drops the state of widgets that are not rendered in a run. Story mode
+# stops before the dashboard's widgets exist, so re-assign each of their keys to
+# keep their values alive across Open → Close. Keys are looked up by prefix
+# (all dashboard widget keys; the ones with {fk} are suffixed by the filter epoch).
+DASHBOARD_KEY_PREFIXES = (
+    "date_range",                       # sidebar date range
+    "proj_", "team_", "sq_", "tag_", "mo_",   # sidebar multiselect filters
+    "fs_", "ft_", "fl_", "fq_",         # table filters
+    "rep_",                             # Monthly Report Generator widgets
+    "cf_",                              # chart click-selection state (+ its *__applied dedup keys)
+)
+
+def keep_dashboard_state():
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(DASHBOARD_KEY_PREFIXES):
+            st.session_state[k] = st.session_state[k]
+
 if st.session_state.get("wrapped_open"):
+    keep_dashboard_state()
     w_year  = st.session_state.get("wrapped_year", this_year)
     w_stats = st.session_state.get("wrapped_stats")
     if w_stats is None or w_stats["year"] != w_year:
         w_today = datetime.today().date()
         w_to    = min(datetime(w_year, 12, 31).date(), w_today)
+        w_error = None
         with st.spinner(f"Loading your {w_year} from Jira…"):
             try:
                 w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token)
+                w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
             except requests.HTTPError as e:
-                st.error(f"Jira API error while loading Wrapped data: {e}")
-                st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)
-                st.stop()
+                w_error = f"Jira API error while loading Wrapped data: {e}"
             except Exception as e:
-                st.error(f"Error while loading Wrapped data: {e}")
-                st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)
-                st.stop()
-        w_stats = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
+                w_error = f"Error while loading Wrapped data: {e}"
+        if w_error:
+            st.error(w_error)
+            st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)
+            st.stop()
         st.session_state.wrapped_stats = w_stats
     wrapped.render_story(w_stats, palette=WRAPPED_PALETTE, on_close=close_wrapped)
     st.stop()
@@ -531,7 +550,8 @@ with st.sidebar:
  
     today        = datetime.today().date()
     default_from = (datetime.today() - timedelta(days=90)).date()
-    date_range   = st.date_input("", value=(default_from, today), max_value=today, label_visibility="collapsed")
+    date_range   = st.date_input("", value=(default_from, today), max_value=today, label_visibility="collapsed",
+                                 key="date_range")
  
     if len(date_range) != 2:
         st.warning("Select a start and end date.")

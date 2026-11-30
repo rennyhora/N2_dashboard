@@ -119,6 +119,35 @@ class DegenerateInputTests(unittest.TestCase):
         self.assertEqual(s["months_elapsed"], 6)
         self.assertAlmostEqual(s["avg_per_month"], 1 / 6)
 
+    def test_month_and_weekday_use_the_offset_jira_returns(self):
+        # 22:00 at -03:00 on Mon 2025-03-31 is already April 1st in UTC; like
+        # app.get_ym we keep the ticket's own offset, so it stays in March/Monday.
+        s = compute([fx.issue("N", "2025-03-31T22:00:00.000-0300")])
+        self.assertEqual(s["monthly"][2], 1)
+        self.assertEqual(s["monthly"][3], 0)
+        self.assertEqual(s["weekdays"][0], 1)   # Monday
+        self.assertEqual(s["weekdays"][1], 0)
+
+    def test_months_elapsed_counts_current_month_in_progress(self):
+        # Known approximation: the in-progress month counts as a full month.
+        for today, months in ((date(2026, 1, 5), 1), (date(2026, 6, 15), 6), (date(2026, 11, 30), 11)):
+            s = compute([], year=2026, today=today)
+            self.assertTrue(s["partial"])
+            self.assertEqual(s["months_elapsed"], months)
+
+    def test_today_is_dec_31_counts_as_complete_year(self):
+        s = compute([fx.issue("N", "2025-12-31T10:00:00.000+0000")], year=2025, today=date(2025, 12, 31))
+        self.assertFalse(s["partial"])
+        self.assertEqual(s["months_elapsed"], 12)
+        self.assertAlmostEqual(s["avg_per_month"], 1 / 12)
+        s = compute([], year=2025, today=date(2025, 12, 30))
+        self.assertTrue(s["partial"])
+        self.assertEqual(s["months_elapsed"], 12)
+
+    def test_malformed_created_raises_so_the_caller_can_report_it(self):
+        with self.assertRaises(ValueError):
+            compute([fx.issue("N", "not-a-date")])
+
     def test_accessors_may_be_an_object(self):
         class Acc:
             pass
