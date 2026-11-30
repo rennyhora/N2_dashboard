@@ -748,8 +748,10 @@ def story_css():
 #  * Handled keys are preventDefault()ed and stopped on keydown AND keyup (so
 #    Space can't also click a focused control natively), and the focused element
 #    is blurred after our click.
-#  * Enter/Space on a focused button are left alone (that button does its own
-#    job); arrows, PageUp/PageDown and Esc work regardless of focus.
+#  * Enter/Space on a button focused with the KEYBOARD (:focus-visible, e.g. via
+#    Tab) are left alone so that button does its own job; a button focused by a
+#    mouse click does not (clickers send Enter/Space meaning "next"), and mouse
+#    clicks blur their button. Arrows, PageUp/PageDown and Esc work regardless.
 #  * Inert when no `.wr-card` is on the page (after Close) and when focus is in
 #    a text field or a ctrl/meta/alt modifier is held.
 #  * Buttons are found via the `st-key-<key>` class (Streamlit >= 1.39), falling
@@ -770,11 +772,23 @@ KEYS_JS = """<script>
     if (parent.__wrappedKeys) {
       doc.removeEventListener("keydown", parent.__wrappedKeys.down, true);
       doc.removeEventListener("keyup", parent.__wrappedKeys.up, true);
+      doc.removeEventListener("click", parent.__wrappedKeys.click, true);
       parent.__wrappedKeys = null;
     }
 
     function isButton(el) {
       return !!(el && el.tagName && el.tagName.toLowerCase() === "button");
+    }
+
+    // True only for a button focused via the keyboard. :focus-visible is false
+    // for mouse-focused buttons; if the browser lacks it we assume mouse focus
+    // so clickers keep working (the click handler below also blurs buttons).
+    function keyboardFocusedButton(el) {
+      try {
+        return isButton(el) && el.matches(":focus-visible");
+      } catch (err) {
+        return false;
+      }
     }
 
     function actionFor(e) {
@@ -783,9 +797,11 @@ KEYS_JS = """<script>
       var t = e.target;
       var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
       if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return null;
-      // Enter/Space on a focused button must press THAT button (native activation).
+      // Enter/Space on a button the user reached with the KEYBOARD (Tab) press
+      // that button natively. A button focused by a MOUSE click must not swallow
+      // clicker Enter/Space, which then mean Next.
       if ((e.key === "Enter" || e.key === " " || e.key === "Spacebar") &&
-          (isButton(t) || isButton(doc.activeElement))) return null;
+          (keyboardFocusedButton(t) || keyboardFocusedButton(doc.activeElement))) return null;
       if (NEXT[e.key]) return "next";
       if (BACK[e.key]) return "back";
       if (e.key === "Escape" || e.key === "Esc") return "exit";
@@ -826,9 +842,20 @@ KEYS_JS = """<script>
       } catch (err) {}
     }
 
-    parent.__wrappedKeys = {down: onKeyDown, up: onKeyUp};
+    // After a MOUSE click (detail > 0) on a story button, drop its focus so a
+    // later clicker Enter/Space cannot re-press that button.
+    function onClick(e) {
+      try {
+        if (!e.detail || !doc.querySelector(".wr-card")) return;
+        var b = e.target && e.target.closest ? e.target.closest("button") : null;
+        if (b) setTimeout(function () { try { b.blur(); } catch (err) {} }, 0);
+      } catch (err) {}
+    }
+
+    parent.__wrappedKeys = {down: onKeyDown, up: onKeyUp, click: onClick};
     doc.addEventListener("keydown", onKeyDown, true);
     doc.addEventListener("keyup", onKeyUp, true);
+    doc.addEventListener("click", onClick, true);
   } catch (err) {}
 })();
 </script>"""
@@ -839,7 +866,7 @@ KEYS_JS = """<script>
 # ~40px controls row and a few px of slack. Measured in headless Chrome at
 # 1920x1080, 1366x768 and 1280x720 (see tests/test_wrapped.py for the guard).
 PRESENT_RESERVE_PX = 128
-PRESENT_SHORT_VIEWPORT_PX = 800   # below this height the compact rules apply
+PRESENT_SHORT_VIEWPORT_PX = 960   # below this height the compact rules apply
 
 
 def present_css():
@@ -854,7 +881,7 @@ def present_css():
   }
   [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"] { gap: 8px !important; }
   /* Fixed-height card: the controls row below it always stays on screen */
-  .wr-card { height: calc(100vh - %(reserve)spx); min-height: 0; margin-bottom: 16px; padding: clamp(16px, 3vh, 48px) clamp(24px, 4vw, 72px); }
+  .wr-card { box-sizing: border-box; height: calc(100vh - %(reserve)spx); min-height: 0; margin-bottom: 16px; padding: clamp(16px, 3vh, 48px) clamp(24px, 4vw, 72px); }
   .wr-card .wr-eyebrow, .wr-card .wr-count { font-size: clamp(13px, min(1.5vw, 2.6vh), 24px); }
   .wr-card .wr-emoji { font-size: clamp(56px, 9vh, 130px); }
   .wr-card .wr-hero { font-size: clamp(80px, min(20vw, 30vh), 280px); }
@@ -871,7 +898,7 @@ def present_css():
   .wr-card .wr-rank-n { font-size: clamp(26px, min(3.8vw, 5.6vh), 60px); width: clamp(26px, 3.8vw, 60px); }
   .wr-card .wr-rank-name { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
   .wr-card .wr-rank-name.wr-clamp2 { -webkit-line-clamp: 1; }   /* hero keeps 2 lines; list rows 1 */
-  .wr-card .wr-name { font-size: clamp(34px, min(6.5vw, 9.5vh), 90px); }
+  .wr-card .wr-name { font-size: clamp(34px, min(6.5vw, 8vh), 90px); }
   .wr-card .wr-foot { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
   .wr-card .wr-rank-track { height: clamp(8px, 1.4vh, 18px); }
   .wr-card .wr-rank-count { font-size: clamp(20px, min(2.6vw, 4vh), 44px); }

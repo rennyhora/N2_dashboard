@@ -424,8 +424,8 @@ class PresentationAssetsTests(unittest.TestCase):
     def test_keys_js_dedupes_and_guards(self):
         js = wrapped.KEYS_JS
         self.assertIn("parent.__wrappedKeys", js)
-        self.assertEqual(js.count("removeEventListener"), 2)   # keydown + keyup
-        self.assertEqual(js.count("addEventListener"), 2)
+        self.assertEqual(js.count("removeEventListener"), 3)   # keydown + keyup + click
+        self.assertEqual(js.count("addEventListener"), 3)
         self.assertIn('".wr-card"', js)              # inert once the story is gone
         for guard in ("ctrlKey", "metaKey", "altKey", "isContentEditable", "textarea", "select"):
             self.assertIn(guard, js)
@@ -460,8 +460,9 @@ class PresentationAssetsTests(unittest.TestCase):
         css = wrapped.present_css()
         self.assertEqual(wrapped.PRESENT_RESERVE_PX, 128)
         self.assertIn("height: calc(100vh - 128px)", css)
-        self.assertIn("@media (max-height: 800px)", css)
-        self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 800)
+        self.assertIn("box-sizing: border-box", css)
+        self.assertIn("@media (max-height: 960px)", css)
+        self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 960)
         self.assertIn("grid-template-columns: repeat(3, 1fr)", css)   # compact recap grid
         self.assertIn("-webkit-line-clamp: 2", css)                   # long names can't blow up tiles
         self.assertIn('[data-testid="stVerticalBlock"] { gap: 8px', css)
@@ -469,11 +470,28 @@ class PresentationAssetsTests(unittest.TestCase):
 
     def test_keys_js_leaves_enter_and_space_to_focused_buttons(self):
         js = wrapped.KEYS_JS
+        # String-level only: this checks the script TEXT. The behaviour was
+        # verified separately by driving real input events in headless Chrome.
         self.assertIn("function isButton", js)
+        self.assertIn("function keyboardFocusedButton", js)
         self.assertIn('e.key === "Enter"', js)
-        self.assertIn("isButton(doc.activeElement)", js)
+        self.assertIn("keyboardFocusedButton(doc.activeElement)", js)
         # the button guard must come before the key -> action mapping
-        self.assertLess(js.index("isButton(doc.activeElement)"), js.index('if (NEXT[e.key]) return "next"'))
+        self.assertLess(js.index("keyboardFocusedButton(doc.activeElement)"),
+                        js.index('if (NEXT[e.key]) return "next"'))
+
+    def test_keys_js_defers_only_for_keyboard_focus_and_blurs_after_mouse(self):
+        # String-level only (JS is not executed here).
+        js = wrapped.KEYS_JS
+        self.assertIn(':focus-visible', js)                      # keyboard focus only
+        self.assertIn("catch (err) {\n        return false;", js)  # unsupported -> treat as mouse focus
+        self.assertIn("isButton(el) && el.matches", js)
+        self.assertIn("e.detail", js)                            # real mouse click
+        self.assertIn(".blur()", js)
+        self.assertIn('addEventListener("click"', js)
+        self.assertIn('removeEventListener("click"', js)         # click listener is deduped too
+        self.assertEqual(js.count("removeEventListener"), 3)
+        self.assertEqual(js.count("addEventListener"), 3)
 
     def test_hint_text(self):
         self.assertIn("Esc to exit", wrapped.HINT_HTML)
