@@ -70,6 +70,20 @@ def _evil_yoy_stats():
     return stats
 
 
+def _awards_stats():
+    """All three award tiles filled, with long, hostile and multi-line winner/runner-up names."""
+    long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
+    evil = fx.user("acc-evil", "<script>alert(1)</script> *bold* _it_")
+    messy = fx.user("acc-messy", "Casey\n\nMadeup\n  Person")
+    issues = []
+    for n, who in enumerate([long] * 22 + [evil] * 21 + [messy] * 3):
+        issues.append(fx.issue(f"W{n}", "2025-03-14T16:00:00.000-0300", "2025-03-14T18:00:00.000-0300",
+                               done=True, retained=True, squad="Sq", assignee=who))
+    stats = wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
+    assert all(stats["awards"][k] for k in ("most_resolved", "fastest", "friday"))
+    return stats
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -142,7 +156,8 @@ class CommonMarkParsingTests(unittest.TestCase):
     def test_every_card_parses_as_raw_html(self):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
                              ("people", _people_stats()), ("evil", _evil_stats()),
-                             ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats())):
+                             ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats()),
+                             ("awards", _awards_stats())):
             for idx in range(wrapped.card_count(stats)):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))

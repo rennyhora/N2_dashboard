@@ -65,15 +65,33 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ## Year Wrapped
 
-A Spotify-Wrapped-style story of the whole N2 team's year: up to thirteen
+A Spotify-Wrapped-style story of the whole N2 team's year: up to fourteen
 full-screen cards (intro, total tickets, compared to last year, busiest month,
 retention rate, resolution speed, SLA compliance, top issue tag, top squads, who we
-asked for help the most, who opens the most Jira, Day of Chaos, and a closing
+asked for help the most, who opens the most Jira, Day of Chaos, the N2 awards, and a closing
 recap). The number of cards is **variable**: a card whose data is missing is
-skipped (today only "Compared to last year"), and the "n / N" counter, the
+skipped ("Compared to last year" and "The N2 awards"), and the "n / N" counter, the
 progress dots and the Next/Back bounds follow the real sequence.
 (`wrapped.card_sequence(stats)` / `card_count(stats)` are the source of truth.)
 
+- **The N2 awards** (after Day of Chaos) has three tiles, each with a winner, the
+  metric and an optional runner-up. "N2" here means the **assignee of retained
+  tickets** (tickets N2 kept, not escalated); tickets are credited to the assignee
+  Jira holds when the data is loaded, grouped by Jira account (not by display
+  name). Unassigned tickets, integration/automation accounts ("app" type) and
+  `IGNORED_PEOPLE` never win. Only tickets **resolved in the year** (a
+  `resolutiondate` inside it) count, for all three awards:
+  - *Most tickets resolved*: the most retained tickets resolved in the year.
+  - *Fastest resolver*: the lowest **median** wall-clock time between created and
+    resolved (the same hours the dashboard uses; negative values are ignored), among
+    assignees with at least `MIN_AWARD_TICKETS` (20, a constant in `wrapped.py`)
+    such tickets. If nobody qualifies the tile says "Not enough data".
+  - *Friday-afternoon survivor*: the most retained tickets **created on a Friday at
+    or after 15:00** (in the offset Jira returns; `FRIDAY_AFTERNOON_HOUR`) that the
+    person resolved. The card footnote repeats these definitions.
+  Ties are broken by the metric, then the casefolded name, then the account id,
+  so the result never depends on input order. A tile with no winner shows a "no
+  winner yet" state; if no tile has a winner the card is skipped.
 - **Compared to last year** sits right after the total card. It compares the year
   with the **same dates one year earlier**: a completed year against the whole
   previous year, a year in progress (Jan 1 to today's month/day) against Jan 1 to the

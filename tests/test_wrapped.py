@@ -176,15 +176,15 @@ class CardHtmlTests(unittest.TestCase):
         s = compute(fx.sample_issues())
         self.assertEqual(wrapped.card_sequence(s), [
             "intro", "total", "month", "retention", "resolution", "sla", "tag",
-            "squads", "escalation", "reporter", "chaos", "recap"])
-        self.assertEqual(wrapped.card_count(s), 12)
+            "squads", "escalation", "reporter", "chaos", "awards", "recap"])
+        self.assertEqual(wrapped.card_count(s), 13)
 
     def test_card_sequence_with_yoy_puts_it_right_after_total(self):
         s = fx.stats_with_yoy()
         self.assertEqual(wrapped.card_sequence(s), [
             "intro", "total", "yoy", "month", "retention", "resolution", "sla", "tag",
-            "squads", "escalation", "reporter", "chaos", "recap"])
-        self.assertEqual(wrapped.card_count(s), 13)
+            "squads", "escalation", "reporter", "chaos", "awards", "recap"])
+        self.assertEqual(wrapped.card_count(s), 14)
         self.assertEqual(len(wrapped.CARD_BUILDERS), len(wrapped.CARD_ORDER))
         self.assertEqual(wrapped.CARD_ORDER[-1], "recap")
 
@@ -193,10 +193,10 @@ class CardHtmlTests(unittest.TestCase):
         for yoy in (None, {}, {"usable": False}):
             s["yoy"] = yoy
             self.assertNotIn("yoy", wrapped.card_sequence(s))
-            self.assertEqual(wrapped.card_count(s), 12)
+            self.assertEqual(wrapped.card_count(s), 13)
 
     def test_counter_and_dots_follow_the_real_sequence(self):
-        for s, n in ((compute(fx.sample_issues()), 12), (fx.stats_with_yoy(), 13)):
+        for s, n in ((compute(fx.sample_issues()), 13), (fx.stats_with_yoy(), 14)):
             for idx in range(n):
                 out = wrapped.render_card(idx, s)
                 self.assertIn(f'data-card="{idx + 1}"', out)
@@ -241,7 +241,7 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("Ada Testperson", wrapped.render_card(9, s))       # top reporter
         self.assertIn("Monday, 3 March", wrapped.render_card(10, s))     # day of chaos
         self.assertIn("Mondays are your busiest weekday (3 tickets)", wrapped.render_card(10, s))
-        self.assertIn("here's to 2026", wrapped.render_card(11, s))
+        self.assertIn("here's to 2026", wrapped.render_card(12, s))
 
     def test_unknown_squad_is_labelled(self):
         issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
@@ -858,6 +858,170 @@ class PeopleStatsTests(unittest.TestCase):
             self.assertNotIn("<img", out)
         self.assertIn("&lt;script&gt;", wrapped.card_top_reporter(s))
         self.assertIn("&lt;img", wrapped.card_top_reporter(s))
+
+
+def award_issue(key, assignee, created="2025-05-05T10:00:00.000+0000",
+                resolved="2025-05-05T12:00:00.000+0000", retained=True):
+    return fx.issue(key, created, resolved, done=bool(resolved), retained=retained,
+                    squad="Sq", assignee=assignee)
+
+
+def many_awards(prefix, assignee, n, **kw):
+    return [award_issue(f"{prefix}{i}", assignee, **kw) for i in range(n)]
+
+
+class AwardsTests(unittest.TestCase):
+    def aw(self, issues, **kw):
+        return compute(issues, **kw)["awards"]
+
+    def test_sample_fixture(self):
+        a = self.aw(fx.sample_issues())
+        self.assertTrue(a["has_winner"])
+        w = a["most_resolved"]                       # Ada (C) and Bo (A) tie at 1 -> name order
+        self.assertEqual((w["name"], w["value"], w["label"]), ("Ada Testperson", 1, "1 ticket"))
+        self.assertEqual(w["runner_up"], {"name": "Bo Placeholder", "label": "1 ticket"})
+        self.assertIsNone(a["fastest"])              # nobody has 20 resolved tickets
+        self.assertIsNone(a["friday"])
+
+    def test_most_resolved_counts_only_retained_resolved_in_the_year_by_assignee(self):
+        issues = (many_awards("a", fx.ADA, 3)
+                  + many_awards("b", fx.BO, 2)
+                  + many_awards("esc", fx.BO, 5, retained=False)                 # escalated: not N2's
+                  + many_awards("open", fx.BO, 5, resolved=None)                  # not resolved
+                  + many_awards("late", fx.BO, 5, resolved="2026-01-03T10:00:00.000+0000"))  # resolved next year
+        a = self.aw(issues)
+        self.assertEqual((a["most_resolved"]["name"], a["most_resolved"]["value"]), ("Ada Testperson", 3))
+        self.assertEqual(a["most_resolved"]["runner_up"], {"name": "Bo Placeholder", "label": "2 tickets"})
+
+    def test_unassigned_app_and_ignored_assignees_are_not_candidates(self):
+        issues = (many_awards("u", None, 9) + many_awards("bot", fx.BOT, 8)
+                  + many_awards("d", DISPATCHER, 7) + many_awards("a", fx.ADA, 1))
+        a = self.aw(issues)
+        self.assertEqual(a["most_resolved"]["name"], "Ada Testperson")
+        self.assertIsNone(a["most_resolved"]["runner_up"])
+        blob = wrapped.card_awards(compute(issues))
+        for hidden in ("Fake Automation", "Dispatcher"):
+            self.assertNotIn(hidden, blob)
+
+    def test_same_display_name_different_accounts_stay_separate(self):
+        t1, t2 = fx.user("t1", "Sam Duplicate"), fx.user("t2", "Sam Duplicate")
+        a = self.aw(many_awards("x", t1, 2) + many_awards("y", t2, 1))
+        self.assertEqual((a["most_resolved"]["id"], a["most_resolved"]["value"]), ("t1", 2))
+        self.assertEqual(a["most_resolved"]["runner_up"]["label"], "1 ticket")
+
+    def test_ties_are_deterministic_regardless_of_input_order(self):
+        zed, amy = fx.user("z", "Zed Fake"), fx.user("a", "amy Fake")
+        issues = many_awards("z", zed, 2) + many_awards("a", amy, 2)
+        a1, a2 = self.aw(issues), self.aw(list(reversed(issues)))
+        self.assertEqual(a1, a2)
+        self.assertEqual(a1["most_resolved"]["name"], "amy Fake")             # casefolded name order
+        same = [fx.user("id-b", "Sam Same"), fx.user("id-a", "Sam Same")]
+        w = self.aw(many_awards("p", same[0], 1) + many_awards("q", same[1], 1))["most_resolved"]
+        self.assertEqual(w["id"], "id-a")                                    # then the account id
+
+    def test_fastest_needs_the_minimum_number_of_resolved_tickets(self):
+        self.assertEqual(wrapped.MIN_AWARD_TICKETS, 20)
+        quick = many_awards("q", fx.ADA, 19, resolved="2025-05-05T10:30:00.000+0000")       # 19: not enough
+        slow = many_awards("s", fx.BO, 20, resolved="2025-05-06T10:00:00.000+0000")         # 24 h, 20 tickets
+        a = self.aw(quick + slow)
+        self.assertEqual(a["fastest"]["name"], "Bo Placeholder")
+        self.assertEqual((a["fastest"]["value"], a["fastest"]["n"]), (24, 20))
+        self.assertEqual(a["fastest"]["label"], "1.0d median")
+        self.assertIsNone(a["fastest"]["runner_up"])
+        self.assertEqual(a["most_resolved"]["name"], "Bo Placeholder")     # 20 vs 19
+        one_more = many_awards("q2", fx.ADA, 1, resolved="2025-05-05T10:30:00.000+0000")
+        self.assertEqual(self.aw(quick + slow + one_more)["fastest"]["name"], "Ada Testperson")
+
+    def test_fastest_uses_the_median_and_ignores_negative_times(self):
+        # 10 instant fixes + 10 slow ones: median is between them; one negative ticket is ignored
+        mixed = (many_awards("f", fx.ADA, 10, resolved="2025-05-05T11:00:00.000+0000")
+                 + many_awards("s", fx.ADA, 10, resolved="2025-05-05T21:00:00.000+0000")
+                 + many_awards("n", fx.ADA, 1, resolved="2025-05-04T10:00:00.000+0000"))      # resolved BEFORE created
+        w = self.aw(mixed)["fastest"]
+        self.assertEqual((w["value"], w["n"]), (6.0, 20))                   # median of 1h x10 and 11h x10
+
+    def test_fastest_runner_up_and_min_is_patchable(self):
+        issues = (many_awards("a", fx.ADA, 3, resolved="2025-05-05T11:00:00.000+0000")
+                  + many_awards("b", fx.BO, 3, resolved="2025-05-05T15:00:00.000+0000"))
+        with mock.patch.object(wrapped, "MIN_AWARD_TICKETS", 3):
+            w = self.aw(issues)["fastest"]
+        self.assertEqual(w["name"], "Ada Testperson")
+        self.assertEqual(w["runner_up"], {"name": "Bo Placeholder", "label": "5h median"})
+        self.assertEqual(wrapped.MIN_AWARD_TICKETS, 20)
+
+    def test_friday_afternoon_survivor_definition(self):
+        fri_3pm = "2025-03-14T15:00:00.000-0300"      # a Friday, exactly 15:00 in the ticket's own offset
+        issues = (many_awards("a", fx.ADA, 2, created=fri_3pm, resolved="2025-03-17T10:00:00.000-0300")
+                  + many_awards("b", fx.BO, 3, created="2025-03-14T14:59:00.000-0300",          # a minute early
+                                resolved="2025-03-17T10:00:00.000-0300")
+                  + many_awards("c", fx.BO, 3, created="2025-03-15T18:00:00.000-0300",          # Saturday
+                                resolved="2025-03-17T10:00:00.000-0300")
+                  + many_awards("d", fx.BO, 3, created="2025-03-14T18:00:00.000-0300", resolved=None)   # not resolved
+                  + many_awards("e", fx.BO, 3, created="2025-03-14T18:00:00.000-0300", retained=False,
+                                resolved="2025-03-17T10:00:00.000-0300"))                        # escalated
+        a = self.aw(issues)
+        self.assertEqual((a["friday"]["name"], a["friday"]["value"]), ("Ada Testperson", 2))
+        self.assertIsNone(a["friday"]["runner_up"])
+
+    def test_friday_uses_the_offset_jira_returns(self):
+        # 22:00 on Friday at -03:00 is already Saturday 01:00 in UTC: it still counts as Friday afternoon.
+        t = many_awards("a", fx.ADA, 1, created="2025-03-14T22:00:00.000-0300", resolved="2025-03-17T10:00:00.000-0300")
+        self.assertEqual(self.aw(t)["friday"]["value"], 1)
+        # 16:00 on Friday at +0000 is fine; 01:00 Friday does not count
+        early = many_awards("b", fx.BO, 1, created="2025-03-14T01:00:00.000+0000", resolved="2025-03-17T10:00:00.000+0000")
+        self.assertIsNone(self.aw(early)["friday"])
+
+    def test_no_winner_at_all(self):
+        a = self.aw([fx.issue("x", "2025-05-05T10:00:00.000+0000", retained=True, squad="S")])   # nobody assigned
+        self.assertFalse(a["has_winner"])
+        self.assertTrue(a["available"])
+        s = compute([award_issue("x", None)])
+        self.assertNotIn("awards", wrapped.card_sequence(s))
+
+    def test_missing_assignee_accessor_skips_the_card(self):
+        acc = {k: v for k, v in fx.ACC.items() if k != "get_assignee"}
+        s = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, acc, today=fx.TODAY)
+        self.assertFalse(s["awards"]["available"])
+        self.assertNotIn("awards", wrapped.card_sequence(s))
+
+    def test_card_with_all_three_winners(self):
+        issues = (many_awards("a", fx.ADA, 20, created="2025-03-14T16:00:00.000-0300",
+                              resolved="2025-03-14T17:00:00.000-0300")
+                  + many_awards("b", fx.BO, 5))
+        out = wrapped.card_awards(compute(issues))
+        self.assertEqual(out.count("\U0001F3C6"), 3)                           # a trophy per tile
+        for title in ("Most tickets resolved", "Fastest resolver", "Friday-afternoon survivor"):
+            self.assertIn(title, out)
+        self.assertIn("Ada Testperson", out)
+        self.assertIn("20 tickets", out)
+        self.assertIn("1h median", out)
+        self.assertIn("Runner-up: Bo Placeholder (5 tickets)", out)
+        self.assertIn("The N2 awards", out)
+
+    def test_footnote_documents_the_definitions(self):
+        out = wrapped.card_awards(compute(many_awards("a", fx.ADA, 1)))
+        self.assertIn("assignee of tickets N2 retained and resolved in 2025", out)
+        self.assertIn("20+ tickets", out)
+        self.assertIn("created on a Friday at or after 15:00", out)
+
+    def test_tile_without_a_winner_has_a_graceful_state(self):
+        out = wrapped.card_awards(compute(many_awards("a", fx.ADA, 2)))
+        self.assertIn("Not enough data", out)                               # fastest needs 20
+        self.assertIn("Needs 20+ resolved tickets", out)
+        self.assertIn("No winner yet", out)                                 # friday
+        self.assertIn("wr-award-empty", out)
+        self.assertNotIn("None", out)
+
+    def test_names_are_escaped_and_single_line(self):
+        evil = fx.user("e", "<script>alert(1)</script>\n\nBo *x*")
+        out = wrapped.card_awards(compute(many_awards("a", evil, 2) + many_awards("b", fx.ADA, 1)))
+        self.assertNotIn("<script>", out)
+        self.assertIn("&lt;script&gt;", out)
+        self.assertNotIn("\n", out)
+
+    def test_card_is_after_day_of_chaos_in_the_order(self):
+        order = wrapped.CARD_ORDER
+        self.assertEqual(order.index("awards"), order.index("chaos") + 1)
 
 
 class PresentationAssetsTests(unittest.TestCase):
