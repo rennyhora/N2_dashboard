@@ -42,9 +42,10 @@ def _people_stats():
     """Stats with long and hostile display names on both people cards."""
     long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
     evil = fx.user("acc-evil", "<script>alert(1)</script> *bold* _it_")
+    messy = fx.user("acc-messy", "Casey\n\nMadeup\n  Person")   # embedded blank line
     issues = [fx.issue(f"P{n}", "2025-05-05T10:00:00.000+0000", squad="Sq",
                        assignee=who, reporter=who)
-              for n, who in enumerate([long, long, evil, fx.ADA, fx.BO, fx.ROBIN])]
+              for n, who in enumerate([long, long, evil, fx.ADA, fx.BO, fx.ROBIN, messy, messy])]
     return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
 
 

@@ -1,8 +1,8 @@
 """AppTest of app.py's Year Wrapped wiring with Jira stubbed out (no network).
 
-requests.post is patched, credentials are dummy env vars set inside the test,
-and nothing reads a real .env or calls Jira. Skipped when streamlit's AppTest
-is unavailable.
+requests.post is patched (no network, no Jira), credentials are dummy env vars
+set inside the test, and dotenv.load_dotenv is patched to a no-op so app.py
+never reads a repo .env. Skipped when streamlit's AppTest is unavailable.
 """
 
 import os
@@ -41,6 +41,11 @@ class AppWrappedTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"JIRA_EMAIL": "x@example.com", "JIRA_TOKEN": "dummy"})
         env.start()
         self.addCleanup(env.stop)
+        # app.py calls load_dotenv() at import; keep the tests independent of any
+        # local .env (the dummy credentials above stay in effect).
+        dotenv = mock.patch("dotenv.load_dotenv", lambda *a, **k: False)
+        dotenv.start()
+        self.addCleanup(dotenv.stop)
 
     def _post(self, issues=None, error=None):
         issues = fx.sample_issues() if issues is None else issues
@@ -130,6 +135,48 @@ class AppWrappedTests(unittest.TestCase):
             self.assertEqual(at.session_state["wrapped_idx"], step)
         self.assertTrue(at.button(key="wrapped_next").disabled)
         self.assertEqual(wrapped.CARD_COUNT, 12)
+
+    def test_real_jira_accessors_drive_the_people_cards(self):
+        """Fake Jira response -> app.get_assignee/get_reporter (the REAL code) -> cards 9/10."""
+        year = datetime.today().year
+        created = f"{year}-01-05T10:00:00.000+0000"
+        u = fx.user
+        robin, ada, bo = u("acc-robin", "Robin Fakename"), u("acc-ada", "Ada Testperson"), u("acc-bo", "Bo Placeholder")
+        casey = {"accountId": "acc-casey", "displayName": "Casey Notype"}      # no accountType at all
+        bot = u("acc-dispatch-bot", "Fake Dispatch Bot", app=True)
+        blank = {"accountId": "acc-raw-id-999", "displayName": "  ", "accountType": "atlassian"}
+        rows = [  # (assignee, reporter), every ticket is escalated (not retained)
+            (robin, ada), (robin, ada), (bot, bo), (None, bot), (casey, casey), (None, blank), (None, None),
+        ]
+        issues = [fx.issue(f"T{n}", created, squad="Fake-Squad", assignee=a, reporter=r)
+                  for n, (a, r) in enumerate(rows)]
+        self._post(issues=issues)
+        at = self._app().run()
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+
+        def card(n):
+            while at.session_state["wrapped_idx"] < n - 1:
+                at.button(key="wrapped_next").click().run()
+            self.assertFalse(at.exception, at.exception)
+            return next(m.value for m in at.markdown if 'class="wr-card"' in m.value)
+
+        esc, rep = card(9), card(10)
+        self.assertIn("Robin Fakename", esc)                      # 2 of 7 escalations
+        self.assertIn("Casey Notype", esc)                        # no accountType -> a normal person
+        self.assertNotIn("Fake Dispatch Bot", esc)                # app assignee not an escalation partner
+        self.assertIn("3 escalated tickets with no assignee not ranked", esc)
+        self.assertIn("1 automation ticket not ranked", esc)
+        self.assertIn("29%", esc)                                 # 2 / 7
+        self.assertIn("Ada Testperson", rep)
+        self.assertIn("Bo Placeholder", rep)
+        self.assertIn("Casey Notype", rep)
+        self.assertNotIn("Fake Dispatch Bot", rep)
+        self.assertIn("1 automation ticket not ranked", rep)      # the app reporter
+        self.assertIn("2 tickets with no reporter not ranked", rep)   # None + blank display name
+        for html_ in (esc, rep):
+            self.assertNotIn("acc-raw-id-999", html_)             # raw accountId never shown
+        self.assertLess(rep.index("Ada Testperson"), rep.index("Bo Placeholder"))   # hero + ranking
 
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()

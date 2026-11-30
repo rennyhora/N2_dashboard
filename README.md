@@ -77,8 +77,9 @@ The two people cards are defined as follows:
 - **Who opens the most Jira:** the *reporter* over all tickets of the year; the
   share is of all tickets.
 - People are grouped by Jira account (two people with the same display name stay
-  separate). Unassigned tickets and Jira integrations/automation reporters
-  (account type "app") are left out, and the card footnote says how many.
+  separate). Unassigned tickets (or ones whose person has no display name) and
+  Jira integrations/automation accounts (account type "app", as reporter or as
+  assignee) are not ranked, and the card footnote says how many.
   `IGNORED_PEOPLE` in `wrapped.py` lists display names (case- and
   whitespace-insensitive) excluded from both rankings. It defaults to
   `("Infra SVC Salesforce Dispatcher",)`, a Salesforce-to-Jira automation that
@@ -131,6 +132,7 @@ cx-n2-dashboard/
 ├── app.py              # Main dashboard
 ├── report.py           # Monthly .pptx report builder (no Streamlit dependency)
 ├── wrapped.py          # Year Wrapped: stats computation + story cards
+├── jira_users.py       # Jira user object -> person (used by app.py and the tests)
 ├── tests/              # unittest suite (python -m unittest discover -s tests)
 ├── requirements.txt    # Python dependencies
 ├── .env.example        # Template for local credentials

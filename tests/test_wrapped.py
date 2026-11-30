@@ -397,7 +397,7 @@ class PeopleStatsTests(unittest.TestCase):
         issues = [person_issue("1", reporter=DISPATCHER), person_issue("2", reporter=DISPATCHER),
                   person_issue("3", reporter=fx.BOT), person_issue("4", reporter=fx.ADA)]
         out = wrapped.card_top_reporter(compute(issues))
-        self.assertIn("3 automation tickets excluded", out)
+        self.assertIn("3 automation tickets not ranked", out)
         self.assertNotIn("Dispatcher", out)
         self.assertNotIn("Fake Automation", out)
 
@@ -405,9 +405,56 @@ class PeopleStatsTests(unittest.TestCase):
         issues = [person_issue("1", assignee=DISPATCHER), person_issue("2", assignee=fx.ADA),
                   person_issue("3")]
         out = wrapped.card_escalation_target(compute(issues))
-        self.assertIn("1 automation ticket excluded", out)
-        self.assertIn("1 escalated ticket without an assignee not counted", out)
+        self.assertIn("1 automation ticket not ranked", out)
+        self.assertIn("1 escalated ticket with no assignee not ranked", out)
         self.assertNotIn("Dispatcher", out)
+
+    def test_app_assignees_are_not_escalation_partners(self):
+        bot = fx.user("acc-bot2", "Fake Dispatch Bot", app=True)
+        issues = [person_issue("1", assignee=bot), person_issue("2", assignee=bot),
+                  person_issue("3", assignee=fx.ADA)]
+        et = self.esc(issues)
+        self.assertEqual([p["name"] for p in et["people"]], ["Ada Testperson"])
+        self.assertEqual((et["app_assignees"], et["unassigned"], et["ignored"]), (2, 0, 0))
+        self.assertEqual(et["people"][0]["share"], 33)            # of ALL escalated tickets
+        out = wrapped.card_escalation_target(compute(issues))
+        self.assertIn("2 automation tickets not ranked", out)
+        self.assertNotIn("Fake Dispatch Bot", out)
+
+    def test_all_escalations_ignored_or_app_fallback_has_no_zero_counts(self):
+        bot = fx.user("acc-bot3", "Fake Dispatch Bot", app=True)
+        issues = [person_issue("1", assignee=bot), person_issue("2", assignee=DISPATCHER)]
+        s = compute(issues)
+        out = wrapped.card_escalation_target(s)
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertIn("No named assignee on escalations", out)
+        self.assertIn("None of the 2 escalated tickets went to a named person", out)
+        self.assertNotIn("0 escalated", out)
+        self.assertNotIn("had no assignee yet", out)
+
+    def test_blank_or_whitespace_names_are_unnamed_not_ranked_by_id(self):
+        blank = {"accountId": "acc-secret-id-123", "displayName": "   \n  ", "accountType": "atlassian"}
+        issues = [person_issue("1", assignee=blank, reporter=blank),
+                  person_issue("2", assignee=fx.ADA, reporter=fx.ADA)]
+        s = compute(issues)
+        self.assertEqual(s["escalation_targets"]["unassigned"], 1)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        for card in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("acc-secret-id-123", card)
+
+    def test_names_with_newlines_are_collapsed_to_one_line(self):
+        messy = fx.user("acc-messy", "Casey\n\n  Madeup\r\nPerson ")
+        s = compute([person_issue("1", assignee=messy, reporter=messy)])
+        self.assertEqual(s["top_reporters"]["people"][0]["name"], "Casey Madeup Person")
+        for card in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("\n", card)
+            self.assertIn("Casey Madeup Person", card)
+
+    def test_wrapped_person_requires_a_name(self):
+        acc = dict(fx.ACC, get_reporter=lambda i: {"id": "only-an-id", "name": "  ", "is_app": False})
+        s = wrapped.compute_wrapped([person_issue("1")], fx.YEAR, acc, today=fx.TODAY)
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        self.assertEqual(s["top_reporters"]["people"], [])
 
     def test_no_escalations_and_no_reporter_data_fall_back_gracefully(self):
         issues = [person_issue("a", retained=True)]             # nobody assigned, no reporter
@@ -423,7 +470,8 @@ class PeopleStatsTests(unittest.TestCase):
         s = compute([person_issue("a"), person_issue("b")])
         out = wrapped.card_escalation_target(s)
         self.assertIn("No named assignee", out)
-        self.assertIn("2 escalated tickets", out)
+        self.assertIn("None of the 2 escalated tickets went to a named person", out)
+        self.assertNotIn("0 escalated", out)
 
     def test_missing_accessors_do_not_raise(self):
         acc = {k: v for k, v in fx.ACC.items() if k not in ("get_assignee", "get_reporter")}
@@ -440,11 +488,11 @@ class PeopleStatsTests(unittest.TestCase):
         a, b = wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)
         self.assertIn("Robin Fakename", a)
         self.assertIn("most-called escalation partner", a)
-        self.assertIn("1 escalated ticket without an assignee not counted", a)
+        self.assertIn("1 escalated ticket with no assignee not ranked", a)
         self.assertIn("Ada Testperson", b)
         self.assertIn("keeps the queue interesting", b)
-        self.assertIn("1 automation ticket excluded", b)
-        self.assertIn("1 ticket had no reporter", b)
+        self.assertIn("1 automation ticket not ranked", b)
+        self.assertIn("1 ticket with no reporter not ranked", b)
         self.assertIn("Bo Placeholder", b)                       # rank 2 row
 
     def test_long_names_are_clamped_not_truncated_in_html(self):

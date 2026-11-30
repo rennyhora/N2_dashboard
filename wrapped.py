@@ -86,10 +86,14 @@ def _acc_opt(acc, name):
 
 
 def _person(raw):
-    """Normalise an accessor result to {"id", "name", "is_app"} or None."""
+    """Normalise an accessor result to {"id", "name", "is_app"} or None.
+
+    Only a non-empty NAME counts as a person (whitespace collapsed to single
+    spaces so it stays on one HTML line); the raw id is never shown.
+    """
     if not isinstance(raw, dict):
         return None
-    name = str(raw.get("name") or raw.get("id") or "").strip()
+    name = " ".join(str(raw.get("name") or "").split())
     if not name:
         return None
     return {"id": str(raw.get("id") or name), "name": name, "is_app": bool(raw.get("is_app"))}
@@ -131,8 +135,9 @@ def compute_wrapped(issues, year, acc, today=None):
     """Compute every card's numbers for tickets *created in* `year`.
 
     `today` (a date) only decides whether the year is still in progress; it
-    defaults to date.today(). Tickets with a missing/unparseable created date
-    are ignored, as are tickets from any other year.
+    defaults to date.today(). Tickets with a missing `created` value, or one
+    parsed to another year, are skipped. A `created` value the accessor cannot
+    parse raises (e.g. ValueError): the caller is expected to report it.
     """
     today = today or date.today()
     is_retained   = _acc_fn(acc, "is_retained")
@@ -167,7 +172,7 @@ def compute_wrapped(issues, year, acc, today=None):
     res_hours = []
     esc_counts, esc_names = {}, {}
     rep_counts, rep_names = {}, {}
-    esc_total = esc_unassigned = esc_ignored = 0
+    esc_total = esc_unassigned = esc_ignored = esc_app = 0
     rep_missing = rep_app = rep_ignored = 0
 
     for issue in issues or []:
@@ -195,6 +200,8 @@ def compute_wrapped(issues, year, acc, today=None):
                 who = _person(get_assignee(issue))
                 if who is None:
                     esc_unassigned += 1
+                elif who["is_app"]:
+                    esc_app += 1
                 elif _norm_name(who["name"]) in ignored:
                     esc_ignored += 1
                 else:
@@ -265,12 +272,14 @@ def compute_wrapped(issues, year, acc, today=None):
         "squads": _ranked(squads, total, TOP_SQUADS),
         "weekdays": weekdays,
         "busiest_weekday": busiest_weekday,
-        # Assignees of ESCALATED (= not retained) tickets. share = count / all
-        # escalated tickets of the year (unassigned and ignored ones included).
+        # Assignees of ESCALATED (= not retained) tickets, integrations ("app"
+        # accounts) excluded. share = count / all escalated tickets of the year
+        # (unassigned, app and ignored ones included in the denominator).
         "escalation_targets": {
             "available": get_assignee is not None,
             "escalated_total": esc_total,
             "unassigned": esc_unassigned,
+            "app_assignees": esc_app,
             "ignored": esc_ignored,
             "people": _rank_people(esc_counts, esc_names, esc_total, TOP_PEOPLE),
         },
@@ -567,14 +576,15 @@ def card_escalation_target(stats, palette=None):
                     "Nothing to hand off. The team kept it all in-house. 🎉")
     else:
         fallback = ("No named assignee on escalations",
-                    f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} "
-                    "had no assignee yet.")
+                    f"None of the {_plural(total, 'escalated ticket', 'escalated tickets')} "
+                    "went to a named person.")
     parts = []
     if unassigned:
-        parts.append(f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} without an "
-                     "assignee not counted")
-    if et.get("ignored"):
-        parts.append(f"{_plural(et['ignored'], 'automation ticket', 'automation tickets')} excluded")
+        parts.append(f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} with no "
+                     "assignee not ranked")
+    automation = (et.get("app_assignees") or 0) + (et.get("ignored") or 0)
+    if automation:
+        parts.append(f"{_plural(automation, 'automation ticket', 'automation tickets')} not ranked")
     note = ("; ".join(parts) + ".") if parts else ""
     return _people_card(8, "Who we asked for help the most", et.get("people") or [], p,
                         "was our most-called escalation partner 🤝",
@@ -591,9 +601,9 @@ def card_top_reporter(stats, palette=None):
     parts = []
     automation = (tr.get("app_reporters") or 0) + (tr.get("ignored") or 0)
     if automation:
-        parts.append(f"{_plural(automation, 'automation ticket', 'automation tickets')} excluded")
+        parts.append(f"{_plural(automation, 'automation ticket', 'automation tickets')} not ranked")
     if tr.get("no_reporter"):
-        parts.append(f"{_plural(tr['no_reporter'], 'ticket', 'tickets')} had no reporter")
+        parts.append(f"{_plural(tr['no_reporter'], 'ticket', 'tickets')} with no reporter not ranked")
     note = ("; ".join(parts) + ".") if parts else ""
     return _people_card(9, "Who opens the most Jira", tr.get("people") or [], p,
                         "keeps the queue interesting 🎫",

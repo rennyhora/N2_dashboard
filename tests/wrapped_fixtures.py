@@ -1,7 +1,8 @@
 """Synthetic Jira-shaped issues + accessors shared by the wrapped tests.
 
-The accessors mirror app.py's helpers (app.py cannot be imported: it runs the
-whole Streamlit script on import), so keep them in sync if those change.
+Most accessors below MIRROR app.py's helpers (app.py cannot be imported: it
+runs the whole Streamlit script on import), so keep them in sync. The people
+accessors are the exception: they call the real jira_users.person_from_user.
 """
 
 import os
@@ -9,6 +10,8 @@ import sys
 from datetime import date, datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from jira_users import person_from_user   # the REAL implementation app.py uses
 
 RETAINED_SQUAD = "CX Tech-L2"
 
@@ -69,22 +72,12 @@ def _get_sla(i):
     return {"available": False}
 
 
-def _person(user):
-    if not user:
-        return None
-    name = (user.get("displayName") or "").strip()
-    pid = user.get("accountId") or name
-    if not pid:
-        return None
-    return {"id": pid, "name": name or pid, "is_app": user.get("accountType") == "app"}
-
-
 def _get_assignee(i):
-    return _person(i["fields"].get("assignee"))
+    return person_from_user(i["fields"].get("assignee"))
 
 
 def _get_reporter(i):
-    return _person(i["fields"].get("reporter"))
+    return person_from_user(i["fields"].get("reporter"))
 
 
 ACC = {

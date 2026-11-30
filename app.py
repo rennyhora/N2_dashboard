@@ -39,6 +39,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 import wrapped
+from jira_users import person_from_user
 
 load_dotenv()
  
@@ -322,22 +323,9 @@ def _compute_sla(i):
         }
     return {"available": False}
  
-def _person(user):
-    """Jira user object -> {"id", "name", "is_app"}, or None when unset.
-
-    id is the accountId (falls back to the display name), so two people with
-    the same display name stay distinct; is_app marks Jira integrations.
-    """
-    if not user:
-        return None
-    name = (user.get("displayName") or "").strip()
-    pid = user.get("accountId") or name
-    if not pid:
-        return None
-    return {"id": pid, "name": name or pid, "is_app": user.get("accountType") == "app"}
-
-def get_assignee(i): return _person(i["fields"].get("assignee"))
-def get_reporter(i): return _person(i["fields"].get("reporter"))
+# People accessors: the logic lives in jira_users.py so tests exercise this very code.
+def get_assignee(i): return person_from_user(i["fields"].get("assignee"))
+def get_reporter(i): return person_from_user(i["fields"].get("reporter"))
 
 def get_ym(i):
     dt = parse_dt(i["fields"].get("created", ""))
