@@ -728,7 +728,12 @@ def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", ke
         if on_close:
             on_close()
 
-    st.markdown(story_css() + (present_css() if present else ""), unsafe_allow_html=True)
+    # Each <style> block MUST be its own st.markdown element: concatenated as
+    # "</style><style>" on one line, CommonMark ends the HTML block at the first
+    # </style> and renders the second block's CSS as visible markdown text.
+    st.markdown(story_css(), unsafe_allow_html=True)
+    if present:
+        st.markdown(present_css(), unsafe_allow_html=True)
     idx = max(0, min(last, int(st.session_state.get(state_key, 0))))
     st.session_state[state_key] = idx
 

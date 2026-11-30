@@ -67,7 +67,10 @@ class RenderStorySmokeTests(unittest.TestCase):
         self.assertTrue(at.session_state["closed"])
 
     def _css(self, at):
-        return at.markdown[0].value
+        return "\n".join(m.value for m in at.markdown if m.value.startswith("<style>"))
+
+    def _card(self, at):
+        return next(m.value for m in at.markdown if 'class="wr-card"' in m.value)
 
     def test_present_button_enters_present_mode_and_injects_css(self):
         at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY))
@@ -79,7 +82,7 @@ class RenderStorySmokeTests(unittest.TestCase):
         for sel in ('[data-testid="stSidebar"]', '[data-testid="stSidebarCollapsedControl"]',
                     '[data-testid="collapsedControl"]', '[data-testid="stToolbar"]'):
             self.assertIn(sel, css)
-        self.assertIn("Esc to exit", at.markdown[2].value)             # key hint
+        self.assertIn("Esc to exit", "".join(m.value for m in at.markdown))             # key hint
         self.assertEqual(_button_labels(at), ["← Back", "Exit present", "✕ Close", "Next →"])
 
     def test_exit_present_button_resets_mode(self):
@@ -103,7 +106,7 @@ class RenderStorySmokeTests(unittest.TestCase):
         for step in range(1, wrapped.CARD_COUNT):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
-            self.assertIn(f"{step + 1} / 10", at.markdown[1].value)
+            self.assertIn(f"{step + 1} / 10", self._card(at))
             self.assertTrue(at.session_state["wrapped_present"])
         self.assertIn("100vh", self._css(at))
 

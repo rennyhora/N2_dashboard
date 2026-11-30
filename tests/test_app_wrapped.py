@@ -90,7 +90,7 @@ class AppWrappedTests(unittest.TestCase):
         self.assertFalse(at.session_state["wrapped_present"])   # new story starts non-present
         at.button(key="wrapped_present_btn").click().run()
         self.assertTrue(at.session_state["wrapped_present"])
-        self.assertIn('[data-testid="stSidebar"]', at.markdown[0].value)
+        self.assertTrue(any("Present mode: hide sidebar" in m.value for m in at.markdown))
         # wrapped_* keys must not be touched by the dashboard keep-alive
         at.button(key="wrapped_next").click().run()
         self.assertTrue(at.session_state["wrapped_present"])
