@@ -1,0 +1,227 @@
+"""Unit tests for wrapped.py (stats computation + HTML card builders)."""
+
+import re
+import unittest
+from datetime import date
+
+import wrapped_fixtures as fx
+import wrapped
+
+
+def compute(issues, year=fx.YEAR, today=fx.TODAY):
+    return wrapped.compute_wrapped(issues, year, fx.ACC, today=today)
+
+
+class ComputeStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.s = compute(fx.sample_issues())
+
+    def test_total_and_year_filtering(self):
+        self.assertEqual(self.s["total"], 5)  # F (2024), G (2026) and created-less H excluded
+        self.assertEqual(self.s["done"], 3)
+        self.assertFalse(self.s["partial"])
+        self.assertEqual(self.s["months_elapsed"], 12)
+        self.assertAlmostEqual(self.s["avg_per_month"], 5 / 12)
+
+    def test_other_years_never_leak_into_rankings(self):
+        names = {x["name"] for x in self.s["squads"]} | {x["name"] for x in self.s["tags"]}
+        for leaked in ("Old-Squad", "New-Squad", "No-Date-Squad", "Old Tag"):
+            self.assertNotIn(leaked, names)
+
+    def test_monthly_and_busiest_month(self):
+        self.assertEqual(self.s["monthly"], [0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+        self.assertEqual(self.s["busiest_month"], {"index": 3, "name": "March", "count": 3})
+
+    def test_busiest_weekday(self):
+        self.assertEqual(self.s["weekdays"], [3, 0, 2, 0, 0, 0, 0])
+        self.assertEqual(self.s["busiest_weekday"], {"index": 0, "name": "Monday", "count": 3})
+
+    def test_retention(self):
+        self.assertEqual(self.s["retention"], {"retained": 3, "escalated": 2, "rate": 60})
+
+    def test_resolution(self):
+        r = self.s["resolution"]
+        self.assertEqual(r["resolved_n"], 3)
+        self.assertAlmostEqual(r["median_hours"], 24)
+        self.assertAlmostEqual(r["fastest_hours"], 2)
+        self.assertEqual(r["median_label"], "1.0d")
+        self.assertEqual(r["fastest_label"], "2h")
+
+    def test_sla(self):
+        self.assertEqual(self.s["sla"], {"available_n": 3, "breached": 1, "met": 2, "compliance": 67})
+
+    def test_tags_and_squads_tie_break_by_name(self):
+        self.assertEqual([t["name"] for t in self.s["tags"]],
+                         ["Access Problem", "Billing Issue", "Unknown"])
+        self.assertEqual(self.s["tags"][0]["count"], 2)
+        self.assertEqual(self.s["tags"][0]["share"], 40)
+        self.assertEqual([q["name"] for q in self.s["squads"]],
+                         ["DOTS-Alpha", "Growth-Beta", "Unknown"])
+        self.assertEqual([q["unknown"] for q in self.s["squads"]], [False, False, True])
+
+    def test_squads_limited_to_top_five(self):
+        issues = [fx.issue(f"K{n}", "2025-02-02T10:00:00.000+0000", squad=f"Squad-{n}")
+                  for n in range(8)]
+        self.assertEqual(len(compute(issues)["squads"]), wrapped.TOP_SQUADS)
+
+    def test_unknown_can_rank_first_and_is_flagged(self):
+        issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
+        issues.append(fx.issue("N", "2025-02-02T10:00:00.000+0000", squad="Real-Squad"))
+        top = compute(issues)["squads"][0]
+        self.assertEqual((top["name"], top["unknown"], top["count"]), ("Unknown", True, 3))
+
+    def test_ties_are_deterministic_regardless_of_input_order(self):
+        # Feb and May tie (1 each); Tuesday 2025-02-04 and Friday 2025-05-09 tie.
+        a = fx.issue("a", "2025-05-09T10:00:00.000+0000", squad="Zeta", tag="T_Z")
+        b = fx.issue("b", "2025-02-04T10:00:00.000+0000", squad="Alpha", tag="T_A")
+        s1, s2 = compute([a, b]), compute([b, a])
+        self.assertEqual(s1, s2)
+        self.assertEqual(s1["busiest_month"]["name"], "February")
+        self.assertEqual(s1["busiest_weekday"]["name"], "Tuesday")
+        self.assertEqual(s1["squads"][0]["name"], "Alpha")
+        self.assertEqual(s1["tags"][0]["name"], "T A")
+
+
+class DegenerateInputTests(unittest.TestCase):
+    def test_empty_year(self):
+        for issues in ([], None, [fx.issue("X", "2020-01-01T00:00:00.000+0000")]):
+            s = compute(issues)
+            self.assertEqual(s["total"], 0)
+            self.assertIsNone(s["busiest_month"])
+            self.assertIsNone(s["busiest_weekday"])
+            self.assertEqual(s["retention"], {"retained": 0, "escalated": 0, "rate": 0})
+            self.assertEqual(s["squads"], [])
+            self.assertEqual(s["tags"], [])
+            self.assertEqual(s["monthly"], [0] * 12)
+
+    def test_no_sla_data(self):
+        issues = [fx.issue("N", "2025-04-01T10:00:00.000+0000", squad="S")]
+        sla = compute(issues)["sla"]
+        self.assertIsNone(sla["compliance"])
+        self.assertEqual(sla["available_n"], 0)
+
+    def test_no_resolved_tickets(self):
+        issues = [fx.issue("N", "2025-04-01T10:00:00.000+0000", squad="S")]
+        r = compute(issues)["resolution"]
+        self.assertEqual(r["resolved_n"], 0)
+        self.assertIsNone(r["median_hours"])
+        self.assertIsNone(r["fastest_hours"])
+        self.assertEqual(r["median_label"], "—")
+
+    def test_negative_resolution_times_are_ignored(self):
+        bad = fx.issue("N", "2025-04-02T10:00:00.000+0000", "2025-04-01T10:00:00.000+0000", done=True)
+        self.assertEqual(compute([bad])["resolution"]["resolved_n"], 0)
+
+    def test_current_year_is_partial(self):
+        issues = [fx.issue("N", "2026-02-01T10:00:00.000+0000")]
+        s = compute(issues, year=2026, today=date(2026, 6, 15))
+        self.assertTrue(s["partial"])
+        self.assertEqual(s["months_elapsed"], 6)
+        self.assertAlmostEqual(s["avg_per_month"], 1 / 6)
+
+    def test_accessors_may_be_an_object(self):
+        class Acc:
+            pass
+        acc = Acc()
+        for name, fn in fx.ACC.items():
+            setattr(acc, name, fn)
+        s = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, acc, today=fx.TODAY)
+        self.assertEqual(s["total"], 5)
+
+
+class CardHtmlTests(unittest.TestCase):
+    def fixtures(self):
+        yield "sample", compute(fx.sample_issues())
+        yield "empty", compute([])
+        yield "partial", compute([fx.issue("N", "2026-02-01T10:00:00.000+0000")],
+                                 year=2026, today=date(2026, 6, 15))
+        yield "no-sla-no-resolved", compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
+
+    def test_card_count(self):
+        self.assertEqual(wrapped.CARD_COUNT, 10)
+        self.assertEqual(len(wrapped.CARD_BUILDERS), 10)
+
+    def test_every_builder_returns_html_for_every_fixture(self):
+        for label, stats in self.fixtures():
+            for idx in range(wrapped.CARD_COUNT):
+                out = wrapped.render_card(idx, stats)
+                self.assertIsInstance(out, str, (label, idx))
+                self.assertTrue(out.strip(), (label, idx))
+                self.assertIn(f'data-card="{idx + 1}"', out)
+                self.assertIn(f"{idx + 1} / {wrapped.CARD_COUNT}", out)
+            self.assertTrue(wrapped.card_empty(stats).strip())
+
+    def test_html_has_no_blank_lines_or_newlines(self):
+        # Streamlit's markdown parser would break the block on a blank line.
+        for _, stats in self.fixtures():
+            for idx in range(wrapped.CARD_COUNT):
+                self.assertNotIn("\n", wrapped.render_card(idx, stats))
+
+    def test_render_card_clamps_index(self):
+        stats = compute(fx.sample_issues())
+        self.assertEqual(wrapped.render_card(-5, stats), wrapped.render_card(0, stats))
+        self.assertEqual(wrapped.render_card(99, stats), wrapped.render_card(9, stats))
+
+    def test_sample_content(self):
+        s = compute(fx.sample_issues())
+        self.assertIn("Your 2025", wrapped.render_card(0, s))
+        self.assertIn(">5<", wrapped.render_card(1, s))
+        self.assertIn("March", wrapped.render_card(2, s))
+        self.assertIn("60%", wrapped.render_card(3, s))
+        self.assertIn("1.0d", wrapped.render_card(4, s))
+        self.assertIn("2h", wrapped.render_card(4, s))
+        self.assertIn("67%", wrapped.render_card(5, s))
+        self.assertIn("Access Problem", wrapped.render_card(6, s))
+        self.assertIn("DOTS-Alpha", wrapped.render_card(7, s))
+        self.assertIn("Mondays", wrapped.render_card(8, s))
+        self.assertIn("here's to 2026", wrapped.render_card(9, s))
+
+    def test_unknown_squad_is_labelled(self):
+        issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
+        out = wrapped.card_squads(compute(issues))
+        self.assertIn("Unknown", out)
+        self.assertIn("no squad set on ticket", out)
+
+    def test_unknown_tag_is_labelled(self):
+        issues = [fx.issue("U", "2025-02-02T10:00:00.000+0000", squad="S")]
+        self.assertIn("no tag set", wrapped.card_tag(compute(issues)))
+
+    def test_fallback_text(self):
+        s = compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
+        self.assertIn("No SLA data", wrapped.card_sla(s))
+        self.assertIn("No resolved tickets", wrapped.card_resolution(s))
+        empty = compute([])
+        self.assertIn("No tickets yet", wrapped.card_busiest_month(empty))
+        self.assertIn("Nothing to wrap for 2025", wrapped.card_empty(empty))
+
+    def test_partial_year_wording(self):
+        s = compute([fx.issue("N", "2026-02-01T10:00:00.000+0000")], year=2026, today=date(2026, 6, 15))
+        self.assertIn("so far in 2026", wrapped.card_total(s))
+        self.assertIn("rest of 2026", wrapped.card_recap(s))
+
+    def test_malicious_names_are_escaped(self):
+        evil = "<script>alert(1)</script>"
+        issues = [fx.issue("X", "2025-02-02T10:00:00.000+0000", squad=evil, tag="<img src=x onerror=1>")]
+        s = compute(issues)
+        for idx in range(wrapped.CARD_COUNT):
+            out = wrapped.render_card(idx, s)
+            self.assertNotIn("<script>", out)
+            self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", wrapped.card_squads(s))
+        self.assertIn("&lt;script&gt;", wrapped.card_recap(s))  # top squad on the recap
+        self.assertIn("&lt;img", wrapped.card_tag(s))
+
+    def test_custom_palette_is_used(self):
+        out = wrapped.render_card(1, compute(fx.sample_issues()), palette={"magenta": "#123456"})
+        self.assertIn("#123456", out)
+
+    def test_story_css_has_keyframes_and_width(self):
+        css = wrapped.story_css()
+        self.assertIn("@keyframes", css)
+        self.assertIn("760px", css)
+        self.assertIn("min-height: 70vh", css)
+        self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+
+if __name__ == "__main__":
+    unittest.main()
