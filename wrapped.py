@@ -32,7 +32,8 @@ import html
 import statistics
 from datetime import date
 
-CARD_COUNT = 10
+# Number of cards in the story: the length of CARD_BUILDERS (defined below).
+CARD_COUNT = 12
 
 DEFAULT_PALETTE = {
     "dark":       "#1B1340",   # dark purple
@@ -58,6 +59,14 @@ UNKNOWN = "Unknown"   # what get_squad / get_issue_tag return when the field is 
 
 TOP_SQUADS = 5
 TOP_TAGS = 3
+TOP_PEOPLE = 5
+
+# Display names (matched case-insensitively) left out of BOTH people rankings
+# (escalation targets and top reporters), e.g. a noisy integration user that Jira
+# reports as a normal account:  IGNORED_PEOPLE = ("Jira Automation Bridge",)
+# Ignored tickets still count in the share denominators; they are reported in
+# the stats under "ignored".
+IGNORED_PEOPLE = ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -65,6 +74,34 @@ TOP_TAGS = 3
 # ─────────────────────────────────────────────────────────────────────────────
 def _acc_fn(acc, name):
     return acc[name] if isinstance(acc, dict) else getattr(acc, name)
+
+
+def _acc_opt(acc, name):
+    """Like _acc_fn, but returns None when the accessor is not provided."""
+    if isinstance(acc, dict):
+        return acc.get(name)
+    return getattr(acc, name, None)
+
+
+def _person(raw):
+    """Normalise an accessor result to {"id", "name", "is_app"} or None."""
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or raw.get("id") or "").strip()
+    if not name:
+        return None
+    return {"id": str(raw.get("id") or name), "name": name, "is_app": bool(raw.get("is_app"))}
+
+
+def _rank_people(counts, names, total, limit):
+    """Top `limit` people by count desc, then name asc, then id (deterministic).
+
+    `counts` is keyed by account id, so different people who happen to share a
+    display name stay separate rows.
+    """
+    rows = sorted(counts.items(), key=lambda kv: (-kv[1], names[kv[0]].casefold(), names[kv[0]], kv[0]))
+    return [{"id": pid, "name": names[pid], "count": c, "share": _pct(c, total)}
+            for pid, c in rows[:limit]]
 
 
 def _pct(n, total):
@@ -99,6 +136,11 @@ def compute_wrapped(issues, year, acc, today=None):
     parse_dt      = _acc_fn(acc, "parse_dt")
     hours_between = _acc_fn(acc, "hours_between")
     fmt_hours     = _acc_fn(acc, "fmt_hours")
+    # People accessors are optional: without them the two people cards show
+    # their "no data" state instead of raising.
+    get_assignee  = _acc_opt(acc, "get_assignee")
+    get_reporter  = _acc_opt(acc, "get_reporter")
+    ignored = {str(n).casefold() for n in IGNORED_PEOPLE}
 
     partial = today < date(year, 12, 31)
     # months_elapsed deliberately counts the in-progress month as a full month
@@ -116,6 +158,10 @@ def compute_wrapped(issues, year, acc, today=None):
     total = done = retained = 0
     sla_available = sla_breached = 0
     res_hours = []
+    esc_counts, esc_names = {}, {}
+    rep_counts, rep_names = {}, {}
+    esc_total = esc_unassigned = esc_ignored = 0
+    rep_missing = rep_app = rep_ignored = 0
 
     for issue in issues or []:
         fields = issue.get("fields", {})
@@ -127,12 +173,37 @@ def compute_wrapped(issues, year, acc, today=None):
         weekdays[created.weekday()] += 1
         if is_done(issue):
             done += 1
-        if is_retained(issue):
+        was_retained = is_retained(issue)
+        if was_retained:
             retained += 1
         squad = get_squad(issue)
         squads[squad] = squads.get(squad, 0) + 1
         tag = get_issue_tag(issue)
         tags[tag] = tags.get(tag, 0) + 1
+
+        # People cards: who received our escalations / who opened the tickets.
+        if not was_retained:
+            esc_total += 1
+            if get_assignee:
+                who = _person(get_assignee(issue))
+                if who is None:
+                    esc_unassigned += 1
+                elif who["name"].casefold() in ignored:
+                    esc_ignored += 1
+                else:
+                    esc_counts[who["id"]] = esc_counts.get(who["id"], 0) + 1
+                    esc_names.setdefault(who["id"], who["name"])
+        if get_reporter:
+            who = _person(get_reporter(issue))
+            if who is None:
+                rep_missing += 1
+            elif who["is_app"]:
+                rep_app += 1
+            elif who["name"].casefold() in ignored:
+                rep_ignored += 1
+            else:
+                rep_counts[who["id"]] = rep_counts.get(who["id"], 0) + 1
+                rep_names.setdefault(who["id"], who["name"])
 
         sla = get_sla(issue) or {}
         if sla.get("available"):
@@ -187,6 +258,25 @@ def compute_wrapped(issues, year, acc, today=None):
         "squads": _ranked(squads, total, TOP_SQUADS),
         "weekdays": weekdays,
         "busiest_weekday": busiest_weekday,
+        # Assignees of ESCALATED (= not retained) tickets. share = count / all
+        # escalated tickets of the year (unassigned and ignored ones included).
+        "escalation_targets": {
+            "available": get_assignee is not None,
+            "escalated_total": esc_total,
+            "unassigned": esc_unassigned,
+            "ignored": esc_ignored,
+            "people": _rank_people(esc_counts, esc_names, esc_total, TOP_PEOPLE),
+        },
+        # Reporters over ALL tickets of the year, integrations ("app" accounts)
+        # excluded. share = count / all tickets of the year.
+        "top_reporters": {
+            "available": get_reporter is not None,
+            "tickets": total,
+            "no_reporter": rep_missing,
+            "app_reporters": rep_app,
+            "ignored": rep_ignored,
+            "people": _rank_people(rep_counts, rep_names, total, TOP_PEOPLE),
+        },
     }
 
 
@@ -253,8 +343,10 @@ _THEMES = [
     (("medium", "magenta"),             "bg",   "lime"),     # 6 SLA
     (("main", "medium"),                "bg",   "lime"),     # 7 tag
     (("dark", "green_dark"),            "bg",   "lime"),     # 8 squads
-    (("light", "main"),                 "dark", "magenta"),  # 9 weekday
-    (("dark", "medium", "magenta"),     "bg",   "lime"),     # 10 recap
+    (("green_dark", "medium"),          "bg",   "light"),    # 9 escalation target
+    (("magenta", "dark"),               "bg",   "lime"),     # 10 top reporter
+    (("light", "main"),                 "dark", "magenta"),  # 11 weekday
+    (("dark", "medium", "magenta"),     "bg",   "lime"),     # 12 recap
 ]
 
 
@@ -419,6 +511,83 @@ def card_squads(stats, palette=None):
     return _shell(7, "Top squads", inner, p)
 
 
+def _people_card(index, eyebrow, people, p, tagline, unit, share_text, fallback, footnote=""):
+    """Podium layout: the #1 person as a hero, then ranks 2-5 as bars."""
+    if not people:
+        title, sub = fallback
+        inner = (
+            '<div class="wr-emoji">🫶</div>'
+            f'<div class="wr-title wr-title-lg">{_esc(title)}</div>'
+            f'<div class="wr-sub">{_esc(sub)}</div>'
+        )
+        return _shell(index, eyebrow, inner, p)
+    top = people[0]
+    peak = top["count"] or 1
+    rows = []
+    for i, person in enumerate(people[1:], start=2):
+        width = max(round(person["count"] * 100 / peak), 4)
+        rows.append(
+            f'<div class="wr-rank"><span class="wr-rank-n">{i}</span>'
+            f'<div class="wr-rank-main"><div class="wr-rank-name wr-clamp2">{_esc(person["name"])}</div>'
+            f'<div class="wr-rank-track"><div class="wr-rank-fill" '
+            f'style="width:{width}%;background:{p["main"]}"></div></div></div>'
+            f'<span class="wr-rank-count">{_num(person["count"])}'
+            f'<small>{person["share"]}%</small></span></div>'
+        )
+    inner = (
+        f'<div class="wr-hero wr-hero-text wr-name wr-clamp2">{_esc(top["name"])}</div>'
+        f'<div class="wr-title">{_esc(tagline)}</div>'
+        f'<div class="wr-sub"><b>{_num(top["count"])}</b> {_esc(unit)} · '
+        f'<b>{top["share"]}%</b> {_esc(share_text)}</div>'
+        + "".join(rows)
+        + (f'<div class="wr-foot">{_esc(footnote)}</div>' if footnote else "")
+    )
+    return _shell(index, eyebrow, inner, p)
+
+
+def _plural(n, one, many):
+    return f"{_num(n)} {one if n == 1 else many}"
+
+
+def card_escalation_target(stats, palette=None):
+    p = _pal(palette)
+    et = stats.get("escalation_targets") or {}
+    total, unassigned = et.get("escalated_total", 0), et.get("unassigned", 0)
+    if not et.get("available"):
+        fallback = ("No assignee data", "Assignees weren't loaded for these tickets.")
+    elif not total:
+        fallback = (f"No escalations {_span(stats)} {stats['year']}",
+                    "Nothing to hand off. The team kept it all in-house. 🎉")
+    else:
+        fallback = ("No named assignee on escalations",
+                    f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} "
+                    "had no assignee yet.")
+    note = (f"{_plural(unassigned, 'escalated ticket', 'escalated tickets')} without an "
+            "assignee not counted." if unassigned else "")
+    return _people_card(8, "Who we asked for help the most", et.get("people") or [], p,
+                        "was our most-called escalation partner 🤝",
+                        "escalations", "of everything we escalated", fallback, note)
+
+
+def card_top_reporter(stats, palette=None):
+    p = _pal(palette)
+    tr = stats.get("top_reporters") or {}
+    if not tr.get("available"):
+        fallback = ("No reporter data", "Reporters weren't loaded for these tickets.")
+    else:
+        fallback = ("No named reporters", "None of these tickets has a person as reporter.")
+    parts = []
+    if tr.get("app_reporters"):
+        parts.append(f"Excludes {_plural(tr['app_reporters'], 'ticket', 'tickets')} "
+                     "opened by integrations")
+    if tr.get("no_reporter"):
+        parts.append(f"{_plural(tr['no_reporter'], 'ticket', 'tickets')} had no reporter")
+    note = ("; ".join(parts) + ".") if parts else ""
+    return _people_card(9, "Who opens the most Jira", tr.get("people") or [], p,
+                        "keeps the queue interesting 🎫",
+                        "tickets opened", "of all tickets", fallback, note)
+
+
 def card_weekday(stats, palette=None):
     p = _pal(palette)
     bw = stats.get("busiest_weekday")
@@ -431,7 +600,7 @@ def card_weekday(stats, palette=None):
         )
     else:
         inner = '<div class="wr-title">No tickets yet — no busiest day to crown.</div>'
-    return _shell(8, "Busiest day of the week", inner, p)
+    return _shell(10, "Busiest day of the week", inner, p)
 
 
 def card_recap(stats, palette=None):
@@ -459,7 +628,7 @@ def card_recap(stats, palette=None):
         f'<div class="wr-grid">{grid}</div>'
         f'<div class="wr-sub">{closing}</div>'
     )
-    return _shell(9, "That's a wrap", inner, p)
+    return _shell(CARD_COUNT - 1, "That's a wrap", inner, p)
 
 
 def card_empty(stats, palette=None):
@@ -481,7 +650,8 @@ def card_empty(stats, palette=None):
 
 CARD_BUILDERS = [
     card_intro, card_total, card_busiest_month, card_retention, card_resolution,
-    card_sla, card_tag, card_squads, card_weekday, card_recap,
+    card_sla, card_tag, card_squads, card_escalation_target, card_top_reporter,
+    card_weekday, card_recap,
 ]
 assert len(CARD_BUILDERS) == CARD_COUNT == len(_THEMES)
 
@@ -542,6 +712,9 @@ def story_css():
   .wr-rank:nth-child(5) { animation-delay: .8s; } .wr-rank:nth-child(6) { animation-delay: .9s; }
   .wr-rank-n { font-size: 30px; font-weight: 900; width: 28px; color: var(--wr-accent); }
   .wr-rank-main { flex: 1; min-width: 0; }
+  .wr-clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+  .wr-name { font-size: clamp(36px, 7vw, 60px); line-height: 1.05; }
+  .wr-foot { font-size: 12px; opacity: .7; animation: wr-rise .6s ease-out 1s both; }
   .wr-rank-name { font-size: 16px; font-weight: 700; margin-bottom: 4px; overflow-wrap: anywhere; }
   .wr-rank-track { height: 10px; background: rgba(255,255,255,.18); border-radius: 6px; overflow: hidden; }
   .wr-rank-fill { height: 100%; border-radius: 6px; transform-origin: left; animation: wr-grow .8s ease-out .6s both; }
@@ -697,6 +870,9 @@ def present_css():
   .wr-card .wr-list li { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
   .wr-card .wr-rank-n { font-size: clamp(26px, min(3.8vw, 5.6vh), 60px); width: clamp(26px, 3.8vw, 60px); }
   .wr-card .wr-rank-name { font-size: clamp(16px, min(2vw, 3.2vh), 34px); }
+  .wr-card .wr-rank-name.wr-clamp2 { -webkit-line-clamp: 1; }   /* hero keeps 2 lines; list rows 1 */
+  .wr-card .wr-name { font-size: clamp(34px, min(6.5vw, 9.5vh), 90px); }
+  .wr-card .wr-foot { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
   .wr-card .wr-rank-track { height: clamp(8px, 1.4vh, 18px); }
   .wr-card .wr-rank-count { font-size: clamp(20px, min(2.6vw, 4vh), 44px); }
   .wr-card .wr-rank-count small { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
@@ -714,6 +890,12 @@ def present_css():
     .wr-card .wr-list li { padding: 5px 0; }
     .wr-card .wr-tile b { font-size: clamp(20px, min(2.6vw, 4.2vh), 40px); }
     .wr-card .wr-tile { padding: 8px 12px; }
+    .wr-card .wr-name { font-size: clamp(30px, min(5.6vw, 8.4vh), 76px); }
+    .wr-card .wr-rank { gap: 10px; }
+    .wr-card .wr-rank-n { font-size: clamp(22px, min(3.2vw, 4.6vh), 44px); }
+    .wr-card .wr-rank-name { font-size: clamp(14px, min(1.8vw, 2.8vh), 28px); margin-bottom: 2px; }
+    .wr-card .wr-rank-count { font-size: clamp(17px, min(2.2vw, 3.4vh), 36px); line-height: 1.1; }
+    .wr-card .wr-rank-track { height: 6px; }
   }
   /* Unobtrusive "Exit present" control */
   .st-key-wrapped_exit_present button { opacity: .4; font-size: 12px; min-height: 0; transition: opacity .2s; }

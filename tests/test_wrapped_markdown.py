@@ -38,6 +38,16 @@ def _stats(empty=False):
     return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
 
 
+def _people_stats():
+    """Stats with long and hostile display names on both people cards."""
+    long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
+    evil = fx.user("acc-evil", "<script>alert(1)</script> *bold* _it_")
+    issues = [fx.issue(f"P{n}", "2025-05-05T10:00:00.000+0000", squad="Sq",
+                       assignee=who, reporter=who)
+              for n, who in enumerate([long, long, evil, fx.ADA, fx.BO, fx.ROBIN])]
+    return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -108,7 +118,8 @@ class CommonMarkParsingTests(unittest.TestCase):
         self.md = MarkdownIt("commonmark", {"html": True})
 
     def test_every_card_parses_as_raw_html(self):
-        for label, stats in (("sample", _stats()), ("empty", _stats(empty=True))):
+        for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
+                             ("people", _people_stats())):
             for idx in range(wrapped.CARD_COUNT):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))

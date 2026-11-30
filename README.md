@@ -65,9 +65,22 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ## Year Wrapped
 
-A Spotify-Wrapped-style story of the whole N2 team's year: ten full-screen cards
-(total tickets, busiest month, retention rate, resolution speed, SLA compliance,
-top issue tag, top squads, busiest weekday, and a closing recap).
+A Spotify-Wrapped-style story of the whole N2 team's year: twelve full-screen cards
+(intro, total tickets, busiest month, retention rate, resolution speed, SLA
+compliance, top issue tag, top squads, who we asked for help the most, who opens
+the most Jira, busiest weekday, and a closing recap).
+
+The two people cards are defined as follows:
+- **Who we asked for help the most:** the *assignee* of tickets N2 escalated
+  (tickets not retained by N2), ranked by count; the share is of all escalated
+  tickets of the year.
+- **Who opens the most Jira:** the *reporter* over all tickets of the year; the
+  share is of all tickets.
+- People are grouped by Jira account (two people with the same display name stay
+  separate). Unassigned tickets and Jira integrations/automation reporters
+  (account type "app") are left out, and the card footnote says how many.
+  `IGNORED_PEOPLE` in `wrapped.py` lists extra display names (case-insensitive) to
+  exclude from both rankings, e.g. a noisy integration user.
 
 - **Open it:** in the sidebar, pick a year (the current year or one of the two
   before it) under **Year Wrapped** and click **🎁 Open Wrapped**.

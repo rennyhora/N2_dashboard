@@ -107,6 +107,30 @@ class AppWrappedTests(unittest.TestCase):
         at.button(key="wrapped_open_btn").click().run()          # reopen: non-present again
         self.assertFalse(at.session_state["wrapped_present"])
 
+    def test_requests_include_reporter_and_story_walks_all_cards(self):
+        import wrapped
+        bodies = []
+
+        def fake_post(url, **kw):
+            bodies.append(kw["json"])
+            return _Resp(fx.sample_issues())
+
+        patcher = mock.patch("requests.post", fake_post)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        at = self._app().run()
+        self.assertTrue(bodies)
+        self.assertIn("reporter", bodies[-1]["fields"])           # dashboard fetch
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertIn("reporter", bodies[-1]["fields"])           # story fetch
+        self.assertIn("assignee", bodies[-1]["fields"])
+        for step in range(1, wrapped.CARD_COUNT):
+            at.button(key="wrapped_next").click().run()
+            self.assertFalse(at.exception, at.exception)
+            self.assertEqual(at.session_state["wrapped_idx"], step)
+        self.assertTrue(at.button(key="wrapped_next").disabled)
+        self.assertEqual(wrapped.CARD_COUNT, 12)
+
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()
         at = self._app().run()

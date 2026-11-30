@@ -3,6 +3,7 @@
 import re
 import unittest
 from datetime import date
+from unittest import mock
 
 import wrapped_fixtures as fx
 import wrapped
@@ -167,8 +168,12 @@ class CardHtmlTests(unittest.TestCase):
         yield "no-sla-no-resolved", compute([fx.issue("N", "2025-04-01T10:00:00.000+0000")])
 
     def test_card_count(self):
-        self.assertEqual(wrapped.CARD_COUNT, 10)
-        self.assertEqual(len(wrapped.CARD_BUILDERS), 10)
+        self.assertEqual(wrapped.CARD_COUNT, 12)
+        self.assertEqual(len(wrapped.CARD_BUILDERS), wrapped.CARD_COUNT)
+        order = [b.__name__ for b in wrapped.CARD_BUILDERS]
+        self.assertEqual(order[7:11], ["card_squads", "card_escalation_target",
+                                       "card_top_reporter", "card_weekday"])
+        self.assertEqual(order[-1], "card_recap")
 
     def test_every_builder_returns_html_for_every_fixture(self):
         for label, stats in self.fixtures():
@@ -189,7 +194,8 @@ class CardHtmlTests(unittest.TestCase):
     def test_render_card_clamps_index(self):
         stats = compute(fx.sample_issues())
         self.assertEqual(wrapped.render_card(-5, stats), wrapped.render_card(0, stats))
-        self.assertEqual(wrapped.render_card(99, stats), wrapped.render_card(9, stats))
+        self.assertEqual(wrapped.render_card(99, stats),
+                         wrapped.render_card(wrapped.CARD_COUNT - 1, stats))
 
     def test_sample_content(self):
         s = compute(fx.sample_issues())
@@ -202,8 +208,10 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("67%", wrapped.render_card(5, s))
         self.assertIn("Access Problem", wrapped.render_card(6, s))
         self.assertIn("DOTS-Alpha", wrapped.render_card(7, s))
-        self.assertIn("Mondays", wrapped.render_card(8, s))
-        self.assertIn("here's to 2026", wrapped.render_card(9, s))
+        self.assertIn("Robin Fakename", wrapped.render_card(8, s))       # escalation target
+        self.assertIn("Ada Testperson", wrapped.render_card(9, s))       # top reporter
+        self.assertIn("Mondays", wrapped.render_card(10, s))
+        self.assertIn("here's to 2026", wrapped.render_card(11, s))
 
     def test_unknown_squad_is_labelled(self):
         issues = [fx.issue(f"U{n}", "2025-02-02T10:00:00.000+0000") for n in range(3)]
@@ -250,6 +258,151 @@ class CardHtmlTests(unittest.TestCase):
         self.assertIn("760px", css)
         self.assertIn("min-height: 70vh", css)
         self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+
+def person_issue(key, assignee=None, reporter=None, retained=False, created="2025-05-05T10:00:00.000+0000"):
+    return fx.issue(key, created, retained=retained, squad="Sq", assignee=assignee, reporter=reporter)
+
+
+class PeopleStatsTests(unittest.TestCase):
+    def esc(self, issues, **kw):
+        return compute(issues, **kw)["escalation_targets"]
+
+    def rep(self, issues, **kw):
+        return compute(issues, **kw)["top_reporters"]
+
+    def test_sample_fixture(self):
+        s = compute(fx.sample_issues())
+        et, tr = s["escalation_targets"], s["top_reporters"]
+        self.assertEqual((et["escalated_total"], et["unassigned"], et["ignored"]), (2, 1, 0))
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in et["people"]],
+                         [("Robin Fakename", 1, 50)])
+        self.assertEqual((tr["tickets"], tr["no_reporter"], tr["app_reporters"]), (5, 1, 1))
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in tr["people"]],
+                         [("Ada Testperson", 2, 40), ("Bo Placeholder", 1, 20)])
+
+    def test_escalation_only_counts_escalated_tickets(self):
+        issues = [person_issue("a", assignee=fx.ADA, retained=True),
+                  person_issue("b", assignee=fx.BO, retained=False),
+                  person_issue("c", assignee=fx.BO, retained=False)]
+        et = self.esc(issues)
+        self.assertEqual(et["escalated_total"], 2)
+        self.assertEqual([(p["name"], p["count"], p["share"]) for p in et["people"]], [("Bo Placeholder", 2, 100)])
+
+    def test_unassigned_escalations_are_excluded_but_counted(self):
+        issues = [person_issue("a", assignee=fx.ADA), person_issue("b"), person_issue("c")]
+        et = self.esc(issues)
+        self.assertEqual(et["unassigned"], 2)
+        self.assertEqual(et["escalated_total"], 3)
+        self.assertEqual(et["people"][0]["share"], 33)          # of ALL escalated tickets
+
+    def test_app_reporters_are_excluded_but_counted(self):
+        issues = [person_issue("a", reporter=fx.BOT), person_issue("b", reporter=fx.BOT),
+                  person_issue("c", reporter=fx.ADA)]
+        tr = self.rep(issues)
+        self.assertEqual(tr["app_reporters"], 2)
+        self.assertEqual([p["name"] for p in tr["people"]], ["Ada Testperson"])
+        self.assertEqual(tr["people"][0]["share"], 33)          # of ALL tickets
+
+    def test_reporters_cover_all_tickets_retained_or_not(self):
+        issues = [person_issue("a", reporter=fx.ADA, retained=True),
+                  person_issue("b", reporter=fx.ADA, retained=False)]
+        self.assertEqual(self.rep(issues)["people"][0]["count"], 2)
+
+    def test_same_display_name_different_accounts_are_not_merged(self):
+        twin1 = fx.user("acc-t1", "Sam Duplicate")
+        twin2 = fx.user("acc-t2", "Sam Duplicate")
+        issues = [person_issue("a", reporter=twin1), person_issue("b", reporter=twin1),
+                  person_issue("c", reporter=twin2)]
+        people = self.rep(issues)["people"]
+        self.assertEqual([(p["id"], p["name"], p["count"]) for p in people],
+                         [("acc-t1", "Sam Duplicate", 2), ("acc-t2", "Sam Duplicate", 1)])
+
+    def test_same_account_with_two_display_names_is_one_person(self):
+        renamed = fx.user("acc-ada", "Ada Renamed")
+        issues = [person_issue("a", reporter=fx.ADA), person_issue("b", reporter=renamed)]
+        people = self.rep(issues)["people"]
+        self.assertEqual(len(people), 1)
+        self.assertEqual(people[0]["count"], 2)
+
+    def test_ties_are_deterministic_count_desc_then_name_asc(self):
+        zed, amy, mid = fx.user("z", "Zed Fake"), fx.user("a", "Amy Fake"), fx.user("m", "Mid Fake")
+        issues = [person_issue("1", reporter=zed), person_issue("2", reporter=amy),
+                  person_issue("3", reporter=mid), person_issue("4", reporter=mid)]
+        a = [p["name"] for p in self.rep(issues)["people"]]
+        b = [p["name"] for p in self.rep(list(reversed(issues)))["people"]]
+        self.assertEqual(a, ["Mid Fake", "Amy Fake", "Zed Fake"])
+        self.assertEqual(a, b)
+
+    def test_top_five_only(self):
+        issues = [person_issue(str(n), reporter=fx.user(f"id{n}", f"Person {n:02d}")) for n in range(8)]
+        self.assertEqual(len(self.rep(issues)["people"]), wrapped.TOP_PEOPLE)
+
+    def test_ignored_people_are_excluded_case_insensitively_from_both_rankings(self):
+        issues = [person_issue("a", assignee=fx.ROBIN, reporter=fx.ADA),
+                  person_issue("b", assignee=fx.BO, reporter=fx.BO)]
+        with mock.patch.object(wrapped, "IGNORED_PEOPLE", ("robin FAKENAME", "ada testperson")):
+            s = compute(issues)
+        self.assertEqual([p["name"] for p in s["escalation_targets"]["people"]], ["Bo Placeholder"])
+        self.assertEqual(s["escalation_targets"]["ignored"], 1)
+        self.assertEqual([p["name"] for p in s["top_reporters"]["people"]], ["Bo Placeholder"])
+        self.assertEqual(s["top_reporters"]["ignored"], 1)
+        self.assertEqual(wrapped.IGNORED_PEOPLE, ())            # default stays empty
+
+    def test_no_escalations_and_no_reporter_data_fall_back_gracefully(self):
+        issues = [person_issue("a", retained=True)]             # nobody assigned, no reporter
+        s = compute(issues)
+        self.assertEqual(s["escalation_targets"]["escalated_total"], 0)
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertEqual(s["top_reporters"]["no_reporter"], 1)
+        self.assertEqual(s["top_reporters"]["people"], [])
+        self.assertIn("No escalations", wrapped.card_escalation_target(s))
+        self.assertIn("No named reporters", wrapped.card_top_reporter(s))
+
+    def test_all_escalations_unassigned_fallback(self):
+        s = compute([person_issue("a"), person_issue("b")])
+        out = wrapped.card_escalation_target(s)
+        self.assertIn("No named assignee", out)
+        self.assertIn("2 escalated tickets", out)
+
+    def test_missing_accessors_do_not_raise(self):
+        acc = {k: v for k, v in fx.ACC.items() if k not in ("get_assignee", "get_reporter")}
+        s = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, acc, today=fx.TODAY)
+        self.assertFalse(s["escalation_targets"]["available"])
+        self.assertFalse(s["top_reporters"]["available"])
+        self.assertEqual(s["escalation_targets"]["people"], [])
+        self.assertIn("No assignee data", wrapped.card_escalation_target(s))
+        self.assertIn("No reporter data", wrapped.card_top_reporter(s))
+        self.assertEqual(s["total"], 5)                          # rest of the stats unaffected
+
+    def test_card_content_and_footnotes(self):
+        s = compute(fx.sample_issues())
+        a, b = wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)
+        self.assertIn("Robin Fakename", a)
+        self.assertIn("most-called escalation partner", a)
+        self.assertIn("1 escalated ticket without an assignee not counted", a)
+        self.assertIn("Ada Testperson", b)
+        self.assertIn("keeps the queue interesting", b)
+        self.assertIn("Excludes 1 ticket opened by integrations", b)
+        self.assertIn("1 ticket had no reporter", b)
+        self.assertIn("Bo Placeholder", b)                       # rank 2 row
+
+    def test_long_names_are_clamped_not_truncated_in_html(self):
+        long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
+        out = wrapped.card_top_reporter(compute([person_issue("a", reporter=long)]))
+        self.assertIn(long["displayName"].strip(), out)          # full name in the HTML
+        self.assertIn("wr-clamp2", out)                          # CSS clamps it to two lines
+
+    def test_malicious_display_names_are_escaped(self):
+        evil = fx.user("acc-x", "<script>alert(1)</script>")
+        evil2 = fx.user("acc-y", '"><img src=x onerror=alert(1)>')
+        s = compute([person_issue("a", assignee=evil, reporter=evil),
+                     person_issue("b", assignee=evil2, reporter=evil2)])
+        for out in (wrapped.card_escalation_target(s), wrapped.card_top_reporter(s)):
+            self.assertNotIn("<script>", out)
+            self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", wrapped.card_top_reporter(s))
+        self.assertIn("&lt;img", wrapped.card_top_reporter(s))
 
 
 class PresentationAssetsTests(unittest.TestCase):
@@ -307,7 +460,6 @@ class PresentationAssetsTests(unittest.TestCase):
         css = wrapped.present_css()
         self.assertEqual(wrapped.PRESENT_RESERVE_PX, 128)
         self.assertIn("height: calc(100vh - 128px)", css)
-        self.assertGreaterEqual(wrapped.PRESENT_RESERVE_PX, 120)   # padding+gaps+controls+slack
         self.assertIn("@media (max-height: 800px)", css)
         self.assertEqual(wrapped.PRESENT_SHORT_VIEWPORT_PX, 800)
         self.assertIn("grid-template-columns: repeat(3, 1fr)", css)   # compact recap grid

@@ -69,15 +69,46 @@ def _get_sla(i):
     return {"available": False}
 
 
+def _person(user):
+    if not user:
+        return None
+    name = (user.get("displayName") or "").strip()
+    pid = user.get("accountId") or name
+    if not pid:
+        return None
+    return {"id": pid, "name": name or pid, "is_app": user.get("accountType") == "app"}
+
+
+def _get_assignee(i):
+    return _person(i["fields"].get("assignee"))
+
+
+def _get_reporter(i):
+    return _person(i["fields"].get("reporter"))
+
+
 ACC = {
     "is_retained": _is_retained, "is_done": _is_done, "get_squad": _get_squad,
     "get_issue_tag": _get_issue_tag, "get_sla": _get_sla, "parse_dt": parse_dt,
     "hours_between": hours_between, "fmt_hours": fmt_hours,
+    "get_assignee": _get_assignee, "get_reporter": _get_reporter,
 }
 
 
+def user(account_id, name, app=False):
+    """A Jira user object as returned for assignee/reporter (obviously fake data)."""
+    return {"accountId": account_id, "displayName": name,
+            "accountType": "app" if app else "atlassian"}
+
+
+ADA = user("acc-ada", "Ada Testperson")
+BO = user("acc-bo", "Bo Placeholder")
+ROBIN = user("acc-robin", "Robin Fakename")
+BOT = user("acc-bot", "Fake Automation", app=True)
+
+
 def issue(key, created, resolved=None, done=False, retained=False, squad=None,
-          tag=None, sla=None):
+          tag=None, sla=None, assignee=None, reporter=None):
     """Build a Jira-shaped issue dict with only the fields app.py reads."""
     fields = {
         "created": created,
@@ -91,6 +122,10 @@ def issue(key, created, resolved=None, done=False, retained=False, squad=None,
         fields["customfield_17153"] = [tag]
     if sla is not None:
         fields["customfield_10033"] = sla
+    if assignee is not None:
+        fields["assignee"] = assignee
+    if reporter is not None:
+        fields["reporter"] = reporter
     return {"key": key, "fields": fields}
 
 
@@ -107,6 +142,10 @@ def completed_sla(breached):
 #   SLA available A, B, D; breached B -> met 2 -> 67%
 #   tags: Access Problem 2 (C, E), Billing Issue 2 (A, B), Unknown 1 (D) -> tie => name order
 #   squads: DOTS-Alpha 2 (A, B), Growth-Beta 2 (C, E), Unknown 1 (D) -> tie => name order
+#   escalated (not retained) = B, D -> total 2; assignees B=Robin, D=unassigned
+#     => escalation target Robin 1 (50%), unassigned 1
+#   reporters: A=Ada, B=Ada, C=Bo, D=Fake Automation (app), E=none
+#     => Ada 2 (40% of 5), Bo 1 (20%); app_reporters 1, no_reporter 1
 YEAR = 2025
 TODAY = date(2026, 1, 15)
 
@@ -115,14 +154,16 @@ def sample_issues():
     return [
         issue("A", "2025-03-03T09:00:00.000-0300", "2025-03-03T11:00:00.000-0300",
               done=True, retained=True, squad="DOTS-Alpha", tag="Billing_Issue",
-              sla=completed_sla(False)),
+              sla=completed_sla(False), assignee=BO, reporter=ADA),
         issue("B", "2025-03-10T10:00:00.000-0300", "2025-03-11T10:00:00.000-0300",
               done=True, retained=False, squad="DOTS-Alpha", tag="Billing_Issue",
-              sla=completed_sla(True)),
+              sla=completed_sla(True), assignee=ROBIN, reporter=ADA),
         issue("C", "2025-03-12T08:00:00.000+0000", "2025-03-15T08:00:00.000+0000",
-              done=True, retained=True, squad="Growth-Beta", tag="Access_Problem"),
+              done=True, retained=True, squad="Growth-Beta", tag="Access_Problem",
+              assignee=ADA, reporter=BO),
         issue("D", "2025-07-07T08:00:00.000+0000", None,
-              done=False, retained=False, sla={"ongoingCycle": {"breached": False}}),
+              done=False, retained=False, sla={"ongoingCycle": {"breached": False}},
+              reporter=BOT),
         issue("E", "2025-12-31T23:30:00.000+0000", None,
               done=False, retained=True, squad="Growth-Beta", tag="Access_Problem"),
         # excluded: other years / no created date

@@ -51,7 +51,7 @@ RETAINED_SQUAD = "CX Tech-L2"
 JIRA_BASE      = f"https://api.atlassian.com/ex/jira/{CLOUD_ID}/rest/api/3"
 JIRA_FIELDS    = (
     "summary,status,assignee,created,resolutiondate,project,"
-    "customfield_10950,customfield_10033,customfield_15420,customfield_17153,priority"
+    "customfield_10950,customfield_10033,customfield_15420,customfield_17153,priority,reporter"
 )
 
 # TLS verification for Jira calls. Defaults to on (secure). Set
@@ -227,7 +227,10 @@ def get_credentials():
 # Jira API  (cached 5 min)
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
+def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str, fields: str):
+    # `fields` is deliberately an argument (not just the JIRA_FIELDS global):
+    # st.cache_data keys on arguments, so changing the field list busts cached
+    # results instead of serving stale issues that lack the new fields.
     jql = (
         f"filter = {FILTER_ID}"
         f' AND created >= "{from_date}"'
@@ -239,7 +242,7 @@ def fetch_all_issues(from_date: str, to_date: str, email: str, _token: str):
  
     while True:
         progress.caption(f"⏳ Fetching tickets… {len(all_issues)} loaded")
-        body = {"jql": jql, "fields": JIRA_FIELDS.split(","), "maxResults": 100}
+        body = {"jql": jql, "fields": fields.split(","), "maxResults": 100}
         if next_token:
             body["nextPageToken"] = next_token
  
@@ -319,6 +322,23 @@ def _compute_sla(i):
         }
     return {"available": False}
  
+def _person(user):
+    """Jira user object -> {"id", "name", "is_app"}, or None when unset.
+
+    id is the accountId (falls back to the display name), so two people with
+    the same display name stay distinct; is_app marks Jira integrations.
+    """
+    if not user:
+        return None
+    name = (user.get("displayName") or "").strip()
+    pid = user.get("accountId") or name
+    if not pid:
+        return None
+    return {"id": pid, "name": name or pid, "is_app": user.get("accountType") == "app"}
+
+def get_assignee(i): return _person(i["fields"].get("assignee"))
+def get_reporter(i): return _person(i["fields"].get("reporter"))
+
 def get_ym(i):
     dt = parse_dt(i["fields"].get("created", ""))
     if not dt: return ""
@@ -467,6 +487,7 @@ WRAPPED_ACC = {
     "is_retained": is_retained, "is_done": is_done, "get_squad": get_squad,
     "get_issue_tag": get_issue_tag, "get_sla": get_sla, "parse_dt": parse_dt,
     "hours_between": hours_between, "fmt_hours": fmt_hours,
+    "get_assignee": get_assignee, "get_reporter": get_reporter,
 }
 WRAPPED_PALETTE = {
     "dark": C_PURPLE_DARK, "medium": C_PURPLE_MID, "main": C_PURPLE_MAIN,
@@ -529,7 +550,7 @@ if st.session_state.get("wrapped_open"):
         w_error = None
         with st.spinner(f"Loading your {w_year} from Jira…"):
             try:
-                w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token)
+                w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token, JIRA_FIELDS)
                 w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
             except requests.HTTPError as e:
                 w_error = f"Jira API error while loading Wrapped data: {e}"
@@ -564,7 +585,7 @@ with st.sidebar:
  
     with st.spinner("Loading from Jira…"):
         try:
-            issues = fetch_all_issues(from_date, to_date, email, token)
+            issues = fetch_all_issues(from_date, to_date, email, token, JIRA_FIELDS)
         except requests.HTTPError as e:
             st.error(f"Jira API error: {e}")
             st.stop()
@@ -1350,7 +1371,7 @@ else:
                     start_ym = shift_ym(report_ym, 2)
                     from_date = f"{start_ym}-01"
                     to_date   = f"{report_ym}-{calendar.monthrange(ry, rm)[1]:02d}"
-                    report_issues = fetch_all_issues(from_date, to_date, email, token)
+                    report_issues = fetch_all_issues(from_date, to_date, email, token, JIRA_FIELDS)
                     decks = build_decks_data(
                         report_issues, report_ym, months_avail, datetime.now().strftime("%d %b %Y"),
                         group_by=gmode, only_entities=(set(chosen) if chosen else None),

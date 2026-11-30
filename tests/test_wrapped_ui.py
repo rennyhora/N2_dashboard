@@ -50,7 +50,7 @@ class RenderStorySmokeTests(unittest.TestCase):
         self.assertEqual(_button_labels(at), ["← Back", "🖥️ Present", "✕ Close", "Next →"])
         self.assertTrue(at.button(key="wrapped_back").disabled)   # first card
         self.assertFalse(at.button(key="wrapped_next").disabled)
-        self.assertIn("1 / 10", at.markdown[1].value)
+        self.assertIn(f"1 / {wrapped.CARD_COUNT}", at.markdown[1].value)
 
     def test_next_back_walk_through_all_cards(self):
         at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY))
@@ -58,7 +58,7 @@ class RenderStorySmokeTests(unittest.TestCase):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
             self.assertEqual(at.session_state["wrapped_idx"], step)
-            self.assertIn(f"{step + 1} / 10", at.markdown[1].value)
+            self.assertIn(f"{step + 1} / {wrapped.CARD_COUNT}", at.markdown[1].value)
         self.assertTrue(at.button(key="wrapped_next").disabled)   # last card
         at.button(key="wrapped_back").click().run()
         self.assertEqual(at.session_state["wrapped_idx"], wrapped.CARD_COUNT - 2)
@@ -108,7 +108,7 @@ class RenderStorySmokeTests(unittest.TestCase):
         for step in range(1, wrapped.CARD_COUNT):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
-            self.assertIn(f"{step + 1} / 10", self._card(at))
+            self.assertIn(f"{step + 1} / {wrapped.CARD_COUNT}", self._card(at))
             self.assertTrue(at.session_state["wrapped_present"])
         self.assertIn("100vh", self._css(at))
 
