@@ -6,13 +6,17 @@ Two layers, deliberately kept apart (same split as report.py):
   * compute_wrapped()  — pure function: Jira-shaped issue dicts in, a plain
     stats dict out. Field accessors (is_retained, get_squad, ...) are injected
     via `acc`, so this module never imports app.py.
-  * card builders      — stats dict in, an HTML string out (one per card).
+  * card builders      — stats dict in, an HTML string out (one per card),
+    plus render_story() which owns Streamlit navigation. streamlit is imported
+    lazily inside render_story(), so everything else runs without it.
 
 Public API:
     CARD_COUNT                                  # number of cards in the story
     compute_wrapped(issues, year, acc, today=None) -> dict
     render_card(index, stats, palette=None) -> str      # HTML for card `index`
     story_css() -> str                                  # shared CSS (animations, layout)
+    render_story(stats, palette=None, on_close=None, state_key="wrapped_idx")
+                                                        # Streamlit UI: card + Back/Next/Close
 
 `acc` is a dict (or any object) exposing these callables, taken from app.py:
     is_retained(issue) -> bool       is_done(issue) -> bool
@@ -553,3 +557,84 @@ def story_css():
   @keyframes wr-grow  { from { transform: scaleX(0); } to { transform: scaleX(1); } }
   @media (prefers-reduced-motion: reduce) { .wr-card, .wr-card * { animation: none !important; } }
 </style>"""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Streamlit story UI  (streamlit is imported lazily so the rest stays testable)
+# ─────────────────────────────────────────────────────────────────────────────
+# Best-effort ←/→ navigation: clicks the Back/Next buttons found by label in the
+# parent page. Any failure (sandboxed iframe, DOM change) is swallowed silently.
+_KEYS_JS = """<script>
+(function () {
+  try {
+    var parent = window.parent;
+    var doc = parent.document;
+    if (parent.__wrappedKeyHandler) {
+      doc.removeEventListener("keydown", parent.__wrappedKeyHandler, true);
+    }
+    parent.__wrappedKeyHandler = function (e) {
+      try {
+        var t = e.target;
+        var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
+        if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return;
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        var want = e.key === "ArrowRight" ? "Next" : e.key === "ArrowLeft" ? "Back" : null;
+        if (!want) return;
+        var buttons = doc.querySelectorAll("button");
+        for (var i = 0; i < buttons.length; i++) {
+          if ((buttons[i].textContent || "").indexOf(want) !== -1) {
+            if (!buttons[i].disabled) { e.preventDefault(); buttons[i].click(); }
+            return;
+          }
+        }
+      } catch (err) {}
+    };
+    doc.addEventListener("keydown", parent.__wrappedKeyHandler, true);
+  } catch (err) {}
+})();
+</script>"""
+
+
+def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True):
+    """Draw the current card plus Back / Close / Next controls.
+
+    The 0-based card index lives in st.session_state[state_key]. `on_close` is
+    called (as a button callback, before the rerun) when Close is pressed. When
+    the year has no tickets, a friendly empty card and only Close are shown.
+    """
+    import streamlit as st
+
+    last = CARD_COUNT - 1
+    empty = not stats.get("total")
+
+    def _go(delta):
+        cur = st.session_state.get(state_key, 0)
+        st.session_state[state_key] = max(0, min(last, cur + delta))
+
+    st.markdown(story_css(), unsafe_allow_html=True)
+    idx = max(0, min(last, int(st.session_state.get(state_key, 0))))
+    st.session_state[state_key] = idx
+
+    st.markdown(card_empty(stats, palette) if empty else render_card(idx, stats, palette),
+                unsafe_allow_html=True)
+
+    if empty:
+        st.button("✕ Close", key="wrapped_close", on_click=on_close, use_container_width=True)
+        return
+
+    back, close, nxt = st.columns([1, 1, 1])
+    with back:
+        st.button("← Back", key="wrapped_back", on_click=_go, args=(-1,),
+                  disabled=idx == 0, use_container_width=True)
+    with close:
+        st.button("✕ Close", key="wrapped_close", on_click=on_close, use_container_width=True)
+    with nxt:
+        st.button("Next →", key="wrapped_next", on_click=_go, args=(1,),
+                  disabled=idx == last, type="primary", use_container_width=True)
+
+    if keyboard:
+        try:
+            import streamlit.components.v1 as components
+            components.html(_KEYS_JS, height=0)
+        except Exception:
+            pass  # arrow keys are a nicety; buttons are the primary navigation

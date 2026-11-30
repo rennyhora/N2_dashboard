@@ -63,6 +63,36 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ---
 
+## Year Wrapped
+
+A Spotify-Wrapped-style story of the whole N2 team's year: ten full-screen cards
+(total tickets, busiest month, retention rate, resolution speed, SLA compliance,
+top issue tag, top squads, busiest weekday, and a closing recap).
+
+- **Open it:** in the sidebar, pick a year (the current year or one of the two
+  before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
+- **Navigate:** **Next →** / **← Back** buttons (the ←/→ arrow keys also work in
+  most browsers), and **✕ Close** to return to the dashboard.
+- **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
+  current year, so wording is "so far"), independent of the sidebar date range
+  and filters. It always covers all squads and teams.
+- **Code:** `wrapped.py` holds the stats computation and card rendering (no
+  dependency on `app.py`); `app.py` only wires the sidebar entry and story mode.
+
+---
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Uses the standard library only. The Streamlit smoke tests in
+`tests/test_wrapped_ui.py` are skipped automatically if Streamlit's `AppTest`
+isn't available.
+
+---
+
 ## Updating the dashboard
 
 1. Edit `app.py` in VSCode
@@ -76,6 +106,9 @@ They'll be prompted to log in with their Google account before accessing the app
 ```
 cx-n2-dashboard/
 ├── app.py              # Main dashboard
+├── report.py           # Monthly .pptx report builder (no Streamlit dependency)
+├── wrapped.py          # Year Wrapped: stats computation + story cards
+├── tests/              # unittest suite (python -m unittest discover -s tests)
 ├── requirements.txt    # Python dependencies
 ├── .env.example        # Template for local credentials
 ├── .gitignore          # Keeps secrets out of git
