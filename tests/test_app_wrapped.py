@@ -78,6 +78,35 @@ class AppWrappedTests(unittest.TestCase):
         self.assertEqual(at.multiselect(key="sq_0").value, ["DOTS-Alpha"])
         self.assertEqual(tuple(at.date_input(key="date_range").value), wanted)
 
+    def test_present_mode_round_trip_keeps_sidebar_state_and_resets_present(self):
+        self._post()
+        at = self._app().run()
+        wanted = (date(2025, 1, 1), date(2025, 6, 30))
+        at.date_input(key="date_range").set_value(wanted)
+        at.multiselect(key="sq_0").set_value(["DOTS-Alpha"])
+        at.run()
+
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.session_state["wrapped_present"])   # new story starts non-present
+        at.button(key="wrapped_present_btn").click().run()
+        self.assertTrue(at.session_state["wrapped_present"])
+        self.assertIn('[data-testid="stSidebar"]', at.markdown[0].value)
+        # wrapped_* keys must not be touched by the dashboard keep-alive
+        at.button(key="wrapped_next").click().run()
+        self.assertTrue(at.session_state["wrapped_present"])
+        self.assertEqual(at.session_state["wrapped_idx"], 1)
+
+        at.button(key="wrapped_close").click().run()
+        self.assertFalse(at.exception, at.exception)
+        self.assertFalse(at.session_state["wrapped_open"])
+        self.assertFalse(at.session_state["wrapped_present"])
+        self.assertEqual(at.multiselect(key="sq_0").value, ["DOTS-Alpha"])
+        self.assertEqual(tuple(at.date_input(key="date_range").value), wanted)
+        self.assertEqual(len(at.sidebar.get("date_input")), 1)   # sidebar is back
+
+        at.button(key="wrapped_open_btn").click().run()          # reopen: non-present again
+        self.assertFalse(at.session_state["wrapped_present"])
+
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()
         at = self._app().run()

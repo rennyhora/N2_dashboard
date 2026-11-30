@@ -252,5 +252,58 @@ class CardHtmlTests(unittest.TestCase):
         self.assertEqual(css.count("<style>"), css.count("</style>"))
 
 
+class PresentationAssetsTests(unittest.TestCase):
+    """JS cannot run here, so assert on the script's content and the CSS strings."""
+
+    def test_keys_js_maps_expected_keys(self):
+        js = wrapped.KEYS_JS
+        for key in ("ArrowRight", "ArrowDown", "PageDown", "Enter", '" "',
+                    "ArrowLeft", "ArrowUp", "PageUp", "Escape"):
+            self.assertIn(key, js)
+
+    def test_keys_js_targets_the_story_buttons(self):
+        js = wrapped.KEYS_JS
+        for key in ("wrapped_next", "wrapped_back", "wrapped_exit_present"):
+            self.assertIn(key, js)
+        self.assertIn("st-key-", js)                 # preferred lookup
+        self.assertIn("textContent", js)             # text fallback
+
+    def test_keys_js_dedupes_and_guards(self):
+        js = wrapped.KEYS_JS
+        self.assertIn("parent.__wrappedKeys", js)
+        self.assertEqual(js.count("removeEventListener"), 2)   # keydown + keyup
+        self.assertEqual(js.count("addEventListener"), 2)
+        self.assertIn('".wr-card"', js)              # inert once the story is gone
+        for guard in ("ctrlKey", "metaKey", "altKey", "isContentEditable", "textarea", "select"):
+            self.assertIn(guard, js)
+        self.assertIn("preventDefault", js)
+        self.assertIn("stopPropagation", js)
+        self.assertIn("blur()", js)
+        self.assertIn("keyup", js)
+        self.assertIn("e.repeat", js)
+
+    def test_keys_js_is_wrapped_in_try_catch(self):
+        js = wrapped.KEYS_JS
+        self.assertTrue(js.lstrip().startswith("<script>") and js.rstrip().endswith("</script>"))
+        self.assertGreaterEqual(js.count("catch (err)"), 3)
+
+    def test_present_css_hides_chrome_and_scales_up(self):
+        css = wrapped.present_css()
+        for sel in ('[data-testid="stSidebar"]', '[data-testid="stSidebarCollapsedControl"]',
+                    '[data-testid="collapsedControl"]', "header", '[data-testid="stToolbar"]',
+                    '[data-testid="stMainBlockContainer"]', ".block-container"):
+            self.assertIn(sel, css)
+        self.assertIn("display: none", css)
+        self.assertIn("min(1200px, 94vw)", css)
+        self.assertIn("100vh", css)
+        self.assertIn("clamp(", css)
+        self.assertIn("@keyframes wr-hint", css)
+        self.assertEqual(css.count("<style>"), css.count("</style>"))
+
+    def test_hint_text(self):
+        self.assertIn("Esc to exit", wrapped.HINT_HTML)
+        self.assertIn("Space", wrapped.HINT_HTML)
+
+
 if __name__ == "__main__":
     unittest.main()

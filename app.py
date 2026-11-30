@@ -478,10 +478,12 @@ def open_wrapped():
     st.session_state.wrapped_open  = True
     st.session_state.wrapped_year  = st.session_state.wrapped_year_sel
     st.session_state.wrapped_idx   = 0
+    st.session_state.wrapped_present = False      # every new story starts non-present
     st.session_state.pop("wrapped_stats", None)   # re-fetch / recompute on every open
 
 def close_wrapped():
     st.session_state.wrapped_open = False
+    st.session_state.wrapped_present = False
 
 this_year = datetime.today().year
 

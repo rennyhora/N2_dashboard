@@ -71,8 +71,14 @@ top issue tag, top squads, busiest weekday, and a closing recap).
 
 - **Open it:** in the sidebar, pick a year (the current year or one of the two
   before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
-- **Navigate:** **Next →** / **← Back** buttons (the ←/→ arrow keys also work in
-  most browsers), and **✕ Close** to return to the dashboard.
+- **Navigate:** **Next →** / **← Back** buttons (keyboard keys also work, see below), and **✕ Close** to return to the dashboard.
+- **Present mode:** click **🖥️ Present** under the card to hide the sidebar and
+  Streamlit chrome and scale the card to fill the screen (for a projector). Leave
+  with **Exit present** or **Esc**; **Close** also leaves it.
+- **Keys / clicker:** Next = →, ↓, Space, Page Down, Enter. Back = ←, ↑, Page Up.
+  Esc = exit present mode. A presentation clicker that sends these keys works.
+  Key control is best-effort (a small script clicks the on-screen buttons), so the
+  buttons always remain as a fallback.
 - **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
   current year, so wording is "so far"), independent of the sidebar date range
   and filters. It always covers all squads and teams.

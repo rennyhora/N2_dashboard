@@ -15,8 +15,10 @@ Public API:
     compute_wrapped(issues, year, acc, today=None) -> dict
     render_card(index, stats, palette=None) -> str      # HTML for card `index`
     story_css() -> str                                  # shared CSS (animations, layout)
+    present_css() -> str                                # extra CSS for presentation mode
+    KEYS_JS                                             # keyboard/clicker handler script
     render_story(stats, palette=None, on_close=None, state_key="wrapped_idx")
-                                                        # Streamlit UI: card + Back/Next/Close
+                                                        # Streamlit UI: card + Back/Present/Close/Next
 
 `acc` is a dict (or any object) exposing these callables, taken from app.py:
     is_retained(issue) -> bool       is_done(issue) -> bool
@@ -564,74 +566,194 @@ def story_css():
 # ─────────────────────────────────────────────────────────────────────────────
 # Streamlit story UI  (streamlit is imported lazily so the rest stays testable)
 # ─────────────────────────────────────────────────────────────────────────────
-# Best-effort ←/→ navigation: clicks the Back/Next buttons found by label in the
-# parent page. Any failure (sandboxed iframe, DOM change) is swallowed silently.
-_KEYS_JS = """<script>
+# Best-effort keyboard / presentation-clicker control. A components.html iframe
+# runs this script, which attaches capture-phase key listeners to the PARENT
+# document and clicks the story's real Streamlit buttons. Notes:
+#  * Dedupe: every rerun re-creates the iframe and re-runs this script, so the
+#    previous listeners (stored on window.parent) are removed before new ones
+#    are added; otherwise one key press would advance several cards.
+#  * Space/Enter on a focused button would activate it natively AND via us, so
+#    keydown and keyup are preventDefault()ed and stopped, and the button is
+#    blurred after our click.
+#  * Inert when no `.wr-card` is on the page (after Close) and when focus is in
+#    a text field or a ctrl/meta/alt modifier is held.
+#  * Buttons are found via the `st-key-<key>` class (Streamlit >= 1.39), falling
+#    back to matching the button text. Everything is in try/catch and silent.
+KEYS_JS = """<script>
 (function () {
   try {
     var parent = window.parent;
     var doc = parent.document;
-    if (parent.__wrappedKeyHandler) {
-      doc.removeEventListener("keydown", parent.__wrappedKeyHandler, true);
-    }
-    parent.__wrappedKeyHandler = function (e) {
-      try {
-        // Stale handler (story closed, dashboard showing): do nothing.
-        if (!doc.querySelector(".wr-card")) return;
-        var t = e.target;
-        var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
-        if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return;
-        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-        var want = e.key === "ArrowRight" ? "Next" : e.key === "ArrowLeft" ? "Back" : null;
-        if (!want) return;
-        var buttons = doc.querySelectorAll("button");
-        for (var i = 0; i < buttons.length; i++) {
-          if ((buttons[i].textContent || "").indexOf(want) !== -1) {
-            if (!buttons[i].disabled) { e.preventDefault(); buttons[i].click(); }
-            return;
-          }
-        }
-      } catch (err) {}
+    var NEXT = {"ArrowRight": 1, "ArrowDown": 1, " ": 1, "Spacebar": 1, "PageDown": 1, "Enter": 1};
+    var BACK = {"ArrowLeft": 1, "ArrowUp": 1, "PageUp": 1};
+    var TARGETS = {
+      next: ["wrapped_next", "Next"],
+      back: ["wrapped_back", "Back"],
+      exit: ["wrapped_exit_present", "Exit present"]
     };
-    doc.addEventListener("keydown", parent.__wrappedKeyHandler, true);
+
+    if (parent.__wrappedKeys) {
+      doc.removeEventListener("keydown", parent.__wrappedKeys.down, true);
+      doc.removeEventListener("keyup", parent.__wrappedKeys.up, true);
+      parent.__wrappedKeys = null;
+    }
+
+    function actionFor(e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return null;
+      if (!doc.querySelector(".wr-card")) return null;
+      var t = e.target;
+      var tag = t && t.tagName ? t.tagName.toLowerCase() : "";
+      if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return null;
+      if (NEXT[e.key]) return "next";
+      if (BACK[e.key]) return "back";
+      if (e.key === "Escape" || e.key === "Esc") return "exit";
+      return null;
+    }
+
+    function findButton(name) {
+      var spec = TARGETS[name];
+      var holder = doc.querySelector(".st-key-" + spec[0]);
+      var btn = holder ? (holder.tagName === "BUTTON" ? holder : holder.querySelector("button")) : null;
+      if (btn) return btn;
+      var all = doc.querySelectorAll("button");
+      for (var i = 0; i < all.length; i++) {
+        if ((all[i].textContent || "").indexOf(spec[1]) !== -1) return all[i];
+      }
+      return null;
+    }
+
+    function onKeyDown(e) {
+      try {
+        var a = actionFor(e);
+        if (!a) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        var btn = findButton(a);
+        if (btn && !btn.disabled) btn.click();
+        var ae = doc.activeElement;
+        if (ae && ae.blur && ae !== doc.body) ae.blur();
+      } catch (err) {}
+    }
+
+    function onKeyUp(e) {
+      try {
+        if (!actionFor(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+      } catch (err) {}
+    }
+
+    parent.__wrappedKeys = {down: onKeyDown, up: onKeyUp};
+    doc.addEventListener("keydown", onKeyDown, true);
+    doc.addEventListener("keyup", onKeyUp, true);
   } catch (err) {}
 })();
 </script>"""
 
 
-def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True):
-    """Draw the current card plus Back / Close / Next controls.
+def present_css():
+    """Extra CSS for presentation mode: hide Streamlit chrome, fill the screen."""
+    return """<style>
+  /* Present mode: hide sidebar, header/toolbar and page padding */
+  [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
+  [data-testid="collapsedControl"], [data-testid="stHeader"], header,
+  [data-testid="stToolbar"] { display: none !important; }
+  [data-testid="stMainBlockContainer"], .block-container {
+      max-width: min(1200px, 94vw) !important; padding: 1.5vh 0 1vh !important;
+  }
+  .wr-card { min-height: calc(100vh - 120px); padding: clamp(24px, 4vh, 56px) clamp(28px, 4vw, 72px); }
+  .wr-card .wr-eyebrow, .wr-card .wr-count { font-size: clamp(14px, 1.5vw, 24px); }
+  .wr-card .wr-emoji { font-size: clamp(64px, 10vh, 140px); }
+  .wr-card .wr-hero { font-size: clamp(96px, min(22vw, 34vh), 300px); }
+  .wr-card .wr-hero-text { font-size: clamp(56px, min(11vw, 17vh), 160px); }
+  .wr-card .wr-hero-md { font-size: clamp(44px, min(8.5vw, 13vh), 110px); }
+  .wr-card .wr-title { font-size: clamp(24px, 3.2vw, 56px); }
+  .wr-card .wr-title-lg { font-size: clamp(28px, 3.6vw, 64px); }
+  .wr-card .wr-sub { font-size: clamp(18px, 2.2vw, 36px); }
+  .wr-card .wr-dim { font-size: clamp(14px, 1.6vw, 26px); }
+  .wr-card .wr-chip { font-size: clamp(12px, 1.3vw, 20px); }
+  .wr-card .wr-bars { height: clamp(140px, 26vh, 340px); gap: clamp(6px, 1vw, 16px); }
+  .wr-card .wr-bar-col span { font-size: clamp(12px, 1.4vw, 22px); }
+  .wr-card .wr-list li { font-size: clamp(18px, 2.2vw, 36px); }
+  .wr-card .wr-rank-n { font-size: clamp(30px, 4vw, 64px); width: clamp(28px, 4vw, 64px); }
+  .wr-card .wr-rank-name { font-size: clamp(18px, 2.2vw, 36px); }
+  .wr-card .wr-rank-track { height: clamp(10px, 1.6vh, 20px); }
+  .wr-card .wr-rank-count { font-size: clamp(22px, 2.8vw, 46px); }
+  .wr-card .wr-rank-count small { font-size: clamp(12px, 1.3vw, 20px); }
+  .wr-card .wr-tile b { font-size: clamp(30px, 4.4vw, 76px); }
+  .wr-card .wr-tile span { font-size: clamp(12px, 1.3vw, 20px); }
+  .wr-card .wr-dot { width: clamp(7px, .9vw, 14px); height: clamp(7px, .9vw, 14px); }
+  /* Unobtrusive "Exit present" control */
+  .st-key-wrapped_exit_present button { opacity: .4; font-size: 12px; min-height: 0; transition: opacity .2s; }
+  .st-key-wrapped_exit_present button:hover { opacity: 1; }
+  /* Key hint: fades out after a few seconds (CSS only) */
+  .wr-hint {
+      position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 1000;
+      padding: 6px 16px; border-radius: 999px; font: 600 13px Inter, -apple-system, sans-serif;
+      background: rgba(27,19,64,.78); color: #FBF8EC; pointer-events: none;
+      animation: wr-hint 6s ease-out forwards;
+  }
+  @keyframes wr-hint { 0%, 70% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
+</style>"""
 
-    The 0-based card index lives in st.session_state[state_key]. `on_close` is
-    called (as a button callback, before the rerun) when Close is pressed. When
-    the year has no tickets, a friendly empty card and only Close are shown.
+
+HINT_HTML = '<div class="wr-hint">← → / Space to navigate · Esc to exit</div>'
+
+
+def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True):
+    """Draw the current card plus Back / Present / Close / Next controls.
+
+    The 0-based card index lives in st.session_state[state_key]; presentation
+    mode in st.session_state["wrapped_present"]. `on_close` is called (as a
+    button callback, before the rerun) when Close is pressed, which also leaves
+    presentation mode. When the year has no tickets, a friendly empty card and
+    only Close are shown.
     """
     import streamlit as st
 
     last = CARD_COUNT - 1
     empty = not stats.get("total")
+    present = bool(st.session_state.get("wrapped_present")) and not empty
 
     def _go(delta):
         cur = st.session_state.get(state_key, 0)
         st.session_state[state_key] = max(0, min(last, cur + delta))
 
-    st.markdown(story_css(), unsafe_allow_html=True)
+    def _set_present(value):
+        st.session_state["wrapped_present"] = value
+
+    def _close():
+        st.session_state["wrapped_present"] = False
+        if on_close:
+            on_close()
+
+    st.markdown(story_css() + (present_css() if present else ""), unsafe_allow_html=True)
     idx = max(0, min(last, int(st.session_state.get(state_key, 0))))
     st.session_state[state_key] = idx
 
     st.markdown(card_empty(stats, palette) if empty else render_card(idx, stats, palette),
                 unsafe_allow_html=True)
+    if present:
+        st.markdown(HINT_HTML, unsafe_allow_html=True)   # own element: animation plays once
 
     if empty:
-        st.button("✕ Close", key="wrapped_close", on_click=on_close, use_container_width=True)
+        st.button("✕ Close", key="wrapped_close", on_click=_close, use_container_width=True)
         return
 
-    back, close, nxt = st.columns([1, 1, 1])
+    back, pres, close, nxt = st.columns(4)
     with back:
         st.button("← Back", key="wrapped_back", on_click=_go, args=(-1,),
                   disabled=idx == 0, use_container_width=True)
+    with pres:
+        if present:
+            st.button("Exit present", key="wrapped_exit_present", on_click=_set_present,
+                      args=(False,), use_container_width=True)
+        else:
+            st.button("🖥️ Present", key="wrapped_present_btn", on_click=_set_present,
+                      args=(True,), use_container_width=True)
     with close:
-        st.button("✕ Close", key="wrapped_close", on_click=on_close, use_container_width=True)
+        st.button("✕ Close", key="wrapped_close", on_click=_close, use_container_width=True)
     with nxt:
         st.button("Next →", key="wrapped_next", on_click=_go, args=(1,),
                   disabled=idx == last, type="primary", use_container_width=True)
@@ -639,6 +761,6 @@ def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", ke
     if keyboard:
         try:
             import streamlit.components.v1 as components
-            components.html(_KEYS_JS, height=0)
+            components.html(KEYS_JS, height=0)
         except Exception:
-            pass  # arrow keys are a nicety; buttons are the primary navigation
+            pass  # keys are a nicety; buttons are the primary navigation
