@@ -84,6 +84,15 @@ def _awards_stats():
     return stats
 
 
+def _everything_stats():
+    """Every optional card on: YoY, awards and the word cloud (15 cards)."""
+    stats = _awards_stats()
+    stats["yoy"] = fx.stats_with_yoy()["yoy"]
+    stats["words"] = wrapped.compute_wrapped(fx.word_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)["words"]
+    assert wrapped.card_count(stats) == 15
+    return stats
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -157,7 +166,7 @@ class CommonMarkParsingTests(unittest.TestCase):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
                              ("people", _people_stats()), ("evil", _evil_stats()),
                              ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats()),
-                             ("awards", _awards_stats())):
+                             ("awards", _awards_stats()), ("words", _everything_stats())):
             for idx in range(wrapped.card_count(stats)):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))

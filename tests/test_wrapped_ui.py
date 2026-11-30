@@ -70,6 +70,11 @@ class RenderStorySmokeTests(unittest.TestCase):
     def test_next_back_walk_through_all_cards_with_yoy(self):
         self._walk(fx.stats_with_yoy(), 14)
 
+    def test_next_back_walk_through_all_fifteen_cards(self):
+        stats = fx.stats_with_yoy()
+        stats["words"] = wrapped.compute_wrapped(fx.word_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)["words"]
+        self._walk(stats, 15)
+
     def test_stale_index_is_clamped_when_the_story_is_shorter(self):
         at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY),
                        wrapped_idx=13)       # an index that only exists in a 14-card story

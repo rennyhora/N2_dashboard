@@ -101,7 +101,7 @@ BOT = user("acc-bot", "Fake Automation", app=True)
 
 
 def issue(key, created, resolved=None, done=False, retained=False, squad=None,
-          tag=None, sla=None, assignee=None, reporter=None):
+          tag=None, sla=None, assignee=None, reporter=None, summary=None):
     """Build a Jira-shaped issue dict with only the fields app.py reads."""
     fields = {
         "created": created,
@@ -119,6 +119,8 @@ def issue(key, created, resolved=None, done=False, retained=False, squad=None,
         fields["assignee"] = assignee
     if reporter is not None:
         fields["reporter"] = reporter
+    if summary is not None:
+        fields["summary"] = summary
     return {"key": key, "fields": fields}
 
 
@@ -198,3 +200,25 @@ def stats_with_yoy():
     prev = wrapped.compute_wrapped(prior_issues(), PRIOR_YEAR, ACC, today=PRIOR_TODAY)
     cur["yoy"] = wrapped.compute_yoy(cur, prev)
     return cur
+
+
+# Word-cloud fixture: 100 tickets created in 2025. Ten "topic" words appear in 10 tickets
+# each and seven "area" words in 14-15 each; "issue" and "customer" are in EVERY ticket
+# (boilerplate, dropped); "Zorblax" (a made-up name) is in one ticket and "Quentin" in four
+# (both below the 5-ticket privacy floor, so they must never surface).
+TOPICS = ["refund", "invoice", "login", "timeout", "checkout", "password", "subscription",
+          "coupon", "booking", "membership"]
+AREAS = ["mobile", "desktop", "partner", "billing", "calendar", "onboarding", "notification"]
+
+
+def word_issues(n=100):
+    out = []
+    for i in range(n):
+        summary = f"{TOPICS[i % 10]} {AREAS[i % 7]} issue for the customer"
+        if i == 0:
+            summary += " Zorblax"
+        if i in (1, 2, 3, 4):
+            summary += " Quentin"
+        out.append(issue(f"W{i}", f"2025-{(i % 12) + 1:02d}-{(i % 27) + 1:02d}T10:00:00.000+0000",
+                         retained=True, squad="Sq", tag="Some_Tag", summary=summary))
+    return out

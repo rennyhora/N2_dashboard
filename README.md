@@ -65,12 +65,12 @@ They'll be prompted to log in with their Google account before accessing the app
 
 ## Year Wrapped
 
-A Spotify-Wrapped-style story of the whole N2 team's year: up to fourteen
+A Spotify-Wrapped-style story of the whole N2 team's year: up to fifteen
 full-screen cards (intro, total tickets, compared to last year, busiest month,
 retention rate, resolution speed, SLA compliance, top issue tag, top squads, who we
-asked for help the most, who opens the most Jira, Day of Chaos, the N2 awards, and a closing
+asked for help the most, who opens the most Jira, Day of Chaos, the N2 awards, your year in words, and a closing
 recap). The number of cards is **variable**: a card whose data is missing is
-skipped ("Compared to last year" and "The N2 awards"), and the "n / N" counter, the
+skipped ("Compared to last year", "The N2 awards" and "Your year in words"), and the "n / N" counter, the
 progress dots and the Next/Back bounds follow the real sequence.
 (`wrapped.card_sequence(stats)` / `card_count(stats)` are the source of truth.)
 
@@ -92,6 +92,24 @@ progress dots and the Next/Back bounds follow the real sequence.
   Ties are broken by the metric, then the casefolded name, then the account id,
   so the result never depends on input order. A tile with no winner shows a "no
   winner yet" state; if no tile has a winner the card is skipped.
+- **Your year in words** (after the awards, before the recap) is a word cloud of the
+  ticket `summary` field for all tickets of the year (automation-created ones
+  included). Words are lowercased; URLs, e-mail addresses, Jira keys (`ABC-123`),
+  anything containing a digit or underscore, words shorter than 3 or longer than 24
+  characters, and English/Portuguese/Spanish stop words are removed. Words are
+  counted by **document frequency** (how many tickets contain them, not how many
+  times). Two filters keep it safe and useful:
+  - *privacy floor:* a word must be in at least `max(5, 0.1% of the year's tickets)`
+    tickets, so a customer's or a person's name seen in one or two tickets can never
+    show up (a name that is in 5+ tickets still can: remove it with the blocklist);
+  - *boilerplate:* words in more than 40% of all tickets (templated summaries) are dropped.
+  `WORD_BLOCKLIST` in `wrapped.py` (casefolded words, empty by default) drops anything
+  else that is just noise, the same way `IGNORED_PEOPLE` works for people. The top 30
+  words are drawn in six sizes with colours from the brand palette (no randomness: the
+  same data always looks the same), plus "The word of the year". So the cloud always fits
+  a projector screen, it draws at most ~260 characters of words and long words get smaller sizes. If fewer than 8
+  words survive the filters the card is skipped. The thresholds are constants in
+  `wrapped_words.py`.
 - **Compared to last year** sits right after the total card. It compares the year
   with the **same dates one year earlier**: a completed year against the whole
   previous year, a year in progress (Jan 1 to today's month/day) against Jan 1 to the
@@ -147,9 +165,14 @@ The two people cards are defined as follows:
   Enter/Space on a focused button press that button; use arrows or Page Up/Down
   with a clicker. Key control is best-effort (a small script clicks the on-screen
   buttons), so the buttons always remain as a fallback.
+- **Data quality:** the comparison card and the word cloud are only as good as the
+  data behind them. "Compared to last year" depends on the saved Jira filter
+  describing last year the same way as this year; the word cloud depends on
+  ticket summaries being meaningful (and is deliberately conservative about rare
+  words).
 - **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
   current year, so wording is "so far"), independent of the sidebar date range
-  and filters. It always covers all squads and teams.
+  and filters, plus the same dates one year earlier for the comparison card. It always covers all squads and teams.
 - **Code:** `wrapped.py` holds the stats computation and card rendering (no
   dependency on `app.py`); `app.py` only wires the sidebar entry and story mode.
 
@@ -182,6 +205,7 @@ cx-n2-dashboard/
 ├── app.py              # Main dashboard
 ├── report.py           # Monthly .pptx report builder (no Streamlit dependency)
 ├── wrapped.py          # Year Wrapped: stats computation + story cards
+├── wrapped_words.py    # Year Wrapped: summary tokenizer + word filters (no Streamlit dependency)
 ├── jira_users.py       # Jira user object -> person (used by app.py and the tests)
 ├── tests/              # unittest suite (python -m unittest discover -s tests)
 ├── requirements.txt    # Python dependencies

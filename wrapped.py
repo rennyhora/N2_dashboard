@@ -6,6 +6,7 @@ Two layers, deliberately kept apart (same split as report.py):
   * compute_wrapped()  — pure function: Jira-shaped issue dicts in, a plain
     stats dict out. Field accessors (is_retained, get_squad, ...) are injected
     via `acc`, so this module never imports app.py.
+  * wrapped_words.py   — the summary tokenizer and word filters behind the word cloud.
   * card builders      — stats dict in, an HTML string out (one per card),
     plus render_story() which owns Streamlit navigation. streamlit is imported
     lazily inside render_story(), so everything else runs without it.
@@ -33,7 +34,10 @@ Public API:
 
 import html
 import statistics
+import zlib
 from datetime import date
+
+import wrapped_words
 
 DEFAULT_PALETTE = {
     "dark":       "#1B1340",   # dark purple
@@ -69,6 +73,12 @@ TOP_PEOPLE = 5
 # the stats under "ignored" (kept separate from "app_reporters" and from
 # unassigned/no-reporter, and never counted twice).
 IGNORED_PEOPLE = ("Infra SVC Salesforce Dispatcher",)
+
+# Words left out of the "Your year in words" card (casefolded; matching ignores case).
+# The card already drops stop words, URLs, e-mails, ticket keys, numbers, words seen in
+# fewer than max(5, 0.1%) tickets (so names stay private) and boilerplate seen in more
+# than 40% of tickets. Add anything else that is just noise, e.g. WORD_BLOCKLIST = ("fwd", "urgent").
+WORD_BLOCKLIST = ()
 
 # "Fastest resolver" only considers assignees with at least this many resolved
 # retained tickets, so one lucky quick ticket cannot win on a tiny sample.
@@ -238,6 +248,7 @@ def compute_wrapped(issues, year, acc, today=None):
     res_hours = []
     esc_counts, esc_names = {}, {}
     rep_counts, rep_names = {}, {}
+    word_df = {}      # word -> number of tickets whose summary contains it
     aw_names, aw_resolved, aw_hours, aw_friday = {}, {}, {}, {}   # retained tickets, by assignee id
     esc_total = esc_unassigned = esc_ignored = esc_app = 0
     rep_missing = rep_app = rep_ignored = 0
@@ -250,6 +261,8 @@ def compute_wrapped(issues, year, acc, today=None):
         total += 1
         monthly[created.month - 1] += 1
         weekdays[created.weekday()] += 1
+        for word in wrapped_words.tokenize(fields.get("summary")):
+            word_df[word] = word_df.get(word, 0) + 1
         day = created.date()
         daily[day] = daily.get(day, 0) + 1
         if is_done(issue):
@@ -359,6 +372,14 @@ def compute_wrapped(issues, year, acc, today=None):
         awards["fastest"]["n"] = len(aw_hours[awards["fastest"]["id"]])
     awards["has_winner"] = any(awards[k] for k in ("most_resolved", "fastest", "friday"))
 
+    top_words = wrapped_words.select_words(word_df, total, WORD_BLOCKLIST)
+    words = {
+        "available": len(top_words) >= wrapped_words.MIN_WORDS_TO_SHOW,
+        "tickets": total,
+        "min_docs": wrapped_words.doc_frequency_bounds(total)[0],
+        "top": [{"word": w, "count": c} for w, c in top_words],
+    }
+
     median_h = statistics.median(res_hours) if res_hours else None
     fastest_h = min(res_hours) if res_hours else None
     sla_met = sla_available - sla_breached
@@ -376,6 +397,7 @@ def compute_wrapped(issues, year, acc, today=None):
         "ticket_interval": {"hours": interval_hours, "label": fmt_interval(interval_hours)},
         "day_of_chaos": chaos,
         "awards": awards,
+        "words": words,
         "monthly": monthly,
         "busiest_month": busiest_month,
         "retention": {
@@ -560,6 +582,7 @@ _THEMES = {
     "reporter":   (("magenta", "dark"),               "bg",   "lime"),
     "chaos":      (("light", "main"),                 "dark", "magenta"),
     "awards":     (("bg", "magenta_lt", "light"),     "dark", "magenta"),
+    "words":      (("medium", "dark"),                "bg",   "lime"),
     "recap":      (("dark", "medium", "magenta"),     "bg",   "lime"),
 }
 
@@ -936,6 +959,61 @@ def card_awards(stats, palette=None):
     return _shell(stats, "awards", "The N2 awards", inner, p, extra_style="--wr-tile:rgba(27,19,64,.09)")
 
 
+_WORD_COLORS = ("lime", "light", "bg", "main", "magenta_lt")   # all readable on the dark card
+WORD_BUCKETS = 6
+# Layout guards so the cloud always fits in present mode (measured at 1024x768 and 1280x720
+# with 30 words of up to 24 characters): the words drawn have a total character budget, and
+# longer words are capped to smaller size buckets.
+WORD_CLOUD_CHAR_BUDGET = 260
+_LONG_WORD_BUCKET_CAPS = ((16, 1), (12, 2), (9, 3))      # (longer than N chars, biggest bucket allowed)
+
+
+def _word_bucket(count, lo, hi, length=0):
+    """0..WORD_BUCKETS-1 by square-root scale between the rarest and commonest shown word."""
+    if hi <= lo:
+        bucket = WORD_BUCKETS // 2
+    else:
+        t = (count ** 0.5 - lo ** 0.5) / (hi ** 0.5 - lo ** 0.5)
+        bucket = min(WORD_BUCKETS - 1, int(t * WORD_BUCKETS))
+    for longer_than, cap in _LONG_WORD_BUCKET_CAPS:
+        if length > longer_than:
+            return min(bucket, cap)
+    return bucket
+
+
+def _words_to_draw(top):
+    """The best-ranked words that fit the character budget (never fewer than the card's minimum)."""
+    shown, chars = [], 0
+    for x in top[:wrapped_words.TOP_WORDS]:
+        chars += len(x["word"])
+        if chars > WORD_CLOUD_CHAR_BUDGET and len(shown) >= wrapped_words.MIN_WORDS_TO_SHOW:
+            break
+        shown.append(x)
+    return shown
+
+
+def card_words(stats, palette=None):
+    p = _pal(palette)
+    w = stats.get("words") or {}
+    top = _words_to_draw(w.get("top") or [])    # bounded, whatever the caller passes
+    counts = [x["count"] for x in top]
+    lo, hi = (min(counts), max(counts)) if counts else (0, 0)
+    # A stable pseudo-random order (CRC32 of the word, never Python's per-run hash()) mixes
+    # big and small words the same way every time, so tests and screenshots stay stable.
+    shuffled = sorted(top, key=lambda x: (zlib.crc32(x["word"].encode("utf-8")), x["word"]))
+    spans = "".join(
+        f'<span class="wr-w wr-w{_word_bucket(x["count"], lo, hi, len(x["word"]))}" '
+        f'style="color:{p[_WORD_COLORS[zlib.crc32(x["word"].encode("utf-8")) % len(_WORD_COLORS)]]}" '
+        f'title="{_esc(x["word"])}: {_plural(x["count"], "ticket", "tickets")}">{_esc(x["word"])}</span>'
+        for x in shuffled
+    )
+    best = top[0] if top else None
+    callout = (f'<div class="wr-title">The word of the year: <b>{_esc(best["word"])}</b>, '
+               f'in {_plural(best["count"], "ticket", "tickets")}</div>') if best else ""
+    inner = f'<div class="wr-cloud">{spans}</div>{callout}'
+    return _shell(stats, "words", "Your year in words", inner, p)
+
+
 def card_recap(stats, palette=None):
     p = _pal(palette)
     bm = stats.get("busiest_month")
@@ -984,13 +1062,13 @@ def card_empty(stats, palette=None):
 # The story is a sequence of card ids; a card whose data is missing is skipped,
 # so the number of cards varies (see card_sequence).
 CARD_ORDER = ["intro", "total", "yoy", "month", "retention", "resolution", "sla",
-              "tag", "squads", "escalation", "reporter", "chaos", "awards", "recap"]
+              "tag", "squads", "escalation", "reporter", "chaos", "awards", "words", "recap"]
 CARD_BUILDERS = {
     "intro": card_intro, "total": card_total, "yoy": card_yoy, "month": card_busiest_month,
     "retention": card_retention, "resolution": card_resolution, "sla": card_sla,
     "tag": card_tag, "squads": card_squads, "escalation": card_escalation_target,
     "reporter": card_top_reporter, "chaos": card_chaos, "awards": card_awards,
-    "recap": card_recap,
+    "words": card_words, "recap": card_recap,
 }
 assert set(CARD_ORDER) == set(CARD_BUILDERS) == set(_THEMES)
 
@@ -998,6 +1076,8 @@ assert set(CARD_ORDER) == set(CARD_BUILDERS) == set(_THEMES)
 def _card_available(card_id, stats):
     if card_id == "yoy":
         return bool((stats.get("yoy") or {}).get("usable"))
+    if card_id == "words":
+        return bool((stats.get("words") or {}).get("available"))
     if card_id == "awards":
         return bool((stats.get("awards") or {}).get("has_winner"))
     return True
@@ -1089,6 +1169,10 @@ def story_css():
   .wr-award-metric { font-size: 14px; font-weight: 700; margin-top: 4px; color: var(--wr-accent); }
   .wr-award-ru { font-size: 12px; opacity: .72; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .wr-award-empty { opacity: .7; }
+  .wr-cloud { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; align-content: center; gap: 6px 18px; text-align: center; }
+  .wr-w { font-weight: 800; line-height: 1.1; max-width: 100%; overflow-wrap: anywhere; animation: wr-pop .6s cubic-bezier(.2,1.4,.4,1) .3s both; }
+  .wr-w0 { font-size: 15px; font-weight: 700; opacity: .85; } .wr-w1 { font-size: 19px; } .wr-w2 { font-size: 24px; }
+  .wr-w3 { font-size: 30px; } .wr-w4 { font-size: 38px; } .wr-w5 { font-size: 48px; font-weight: 900; }
   .wr-arrow { font-weight: 800; margin-right: .08em; color: var(--wr-accent); }
   .wr-chaos-date { font-size: clamp(26px, 6vw, 44px); font-weight: 900; line-height: 1.05; letter-spacing: -.02em; overflow-wrap: anywhere; animation: wr-pop .7s cubic-bezier(.2,1.4,.4,1) .15s both; }
   .wr-tile { background: var(--wr-tile, rgba(255,255,255,.12)); border-radius: 16px; padding: 14px 16px; animation: wr-rise .5s ease-out .5s both; }
@@ -1277,6 +1361,10 @@ def present_css():
   .wr-card .wr-grid-2 { grid-template-columns: repeat(2, 1fr); }
   .wr-card .wr-grid-3 { grid-template-columns: repeat(3, 1fr); }
   .wr-card .wr-chaos-date { font-size: clamp(28px, min(4.6vw, 7vh), 72px); }
+  .wr-card .wr-cloud { gap: clamp(4px, .8vh, 12px) clamp(12px, 1.6vw, 30px); }
+  .wr-card .wr-w0 { font-size: clamp(14px, min(1.5vw, 2.6vh), 30px); } .wr-card .wr-w1 { font-size: clamp(17px, min(1.9vw, 3.3vh), 38px); }
+  .wr-card .wr-w2 { font-size: clamp(20px, min(2.4vw, 4.2vh), 48px); } .wr-card .wr-w3 { font-size: clamp(24px, min(3vw, 5.2vh), 62px); }
+  .wr-card .wr-w4 { font-size: clamp(28px, min(3.8vw, 6.6vh), 80px); } .wr-card .wr-w5 { font-size: clamp(34px, min(4.8vw, 8.4vh), 104px); }
   .wr-card .wr-awards { gap: clamp(10px, 1.4vw, 24px); }
   .wr-card .wr-award { padding: clamp(10px, 1.8vh, 24px) clamp(12px, 1.3vw, 24px); border-radius: clamp(14px, 2vh, 24px); }
   .wr-card .wr-trophy { font-size: clamp(30px, min(4vw, 6.5vh), 72px); }
