@@ -106,8 +106,9 @@ progress dots and the Next/Back bounds follow the real sequence.
   - *people:* every word part of the display names of the people in the data (reporters,
     escalation assignees, award assignees; split on spaces, dots, hyphens and apostrophes,
     parts under 3 characters ignored, also without accents) is dropped, so a colleague's
-    own name never appears, however often it is typed. Possessives (`customer's`) count
-    as the bare word;
+    own name never appears, however often it is typed. Side effect: if someone in the data
+    is called e.g. Mark, Rose, Will or Grace, that ordinary word is removed from the cloud
+    for everyone. `WORD_BLOCKLIST` is for customer names and noise words, not for people;
   - *boilerplate:* words in more than 40% of all tickets (templated summaries) are dropped.
   `WORD_BLOCKLIST` in `wrapped.py` (casefolded words, empty by default) drops anything
   else that is just noise, the same way `IGNORED_PEOPLE` works for people. The top 30
@@ -186,8 +187,12 @@ The two people cards are defined as follows:
   Day of Chaos "normal day" and the year-over-year windows, so in the first days of
   January (Jan 1-3) those figures are rough. The "normal day" is the average over
   calendar days, weekends included.
-- **Screen sizes:** present mode is checked at 1024x768, 1280x720, 1366x768, 1440x900,
-  1920x1080 and 2560x1440. Smaller screens (e.g. 1024x600) are not supported.
+- **Screen sizes:** the present-mode layout was measured by hand in headless Chrome at
+  1024x768, 1280x720, 1366x768, 1440x900, 1920x1080 and 2560x1440, including with
+  long-name and long-word stress data. Only part of that is covered by the automated
+  tests (they guard the layout budget at a few sizes, not the rendered result), and the
+  measuring scripts are not in the repo. Safari, Firefox and a real clicker or projector
+  were not tested. Smaller screens (e.g. 1024x600) are not supported.
 - **Data quality:** the comparison card and the word cloud are only as good as the
   data behind them. "Compared to last year" depends on the saved Jira filter
   describing last year the same way as this year; the word cloud depends on

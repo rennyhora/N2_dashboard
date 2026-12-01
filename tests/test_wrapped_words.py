@@ -68,11 +68,15 @@ class TokenizerTests(unittest.TestCase):
             self.assertIsInstance(ww.tokenize(v), set)
         self.assertEqual(ww.tokenize(None), set())
 
-    def test_possessives_count_as_the_bare_word(self):
+    def test_possessives_leave_the_bare_word_and_a_dropped_one_letter_s(self):
+        # Tokens split at the apostrophe; the stray "s" is dropped by the minimum word length.
         self.assertEqual(ww.tokenize("customer's refund, Partner\u2019s invoice, users' login"),
                          {"customer", "refund", "partner", "invoice", "users", "login"})
         self.assertNotIn("s", ww.tokenize("customer's"))
-        self.assertEqual(ww.tokenize("the dog\u2019S bone"), {"dog", "bone"})          # case-insensitive
+        self.assertEqual(ww.tokenize("the dog\u2019S bone"), {"dog", "bone"})          # upper-case S too
+        # the same split is what lets name parts with an apostrophe match summary words
+        self.assertEqual(ww.name_words(["Ada O'Neil"]), {"ada", "neil"})
+        self.assertTrue(ww.name_words(["Ada O'Neil"]) & ww.tokenize("escalated to Neil's team"))
 
     def test_new_portuguese_stop_words(self):
         self.assertEqual(ww.tokenize("pra pro sobre ate cliente"), {"cliente"})
@@ -82,6 +86,7 @@ class TokenizerTests(unittest.TestCase):
                          {"ada", "test", "person", "neil", "fake"})                 # parts under 3 chars ignored
         self.assertEqual(ww.name_words(["Jo\u00e3o Fake"]), {"jo\u00e3o", "joao", "fake"})
         self.assertEqual(ww.name_words([]), set())
+        self.assertEqual(ww.name_words([None, 5, "Ada Fake"]), {"ada", "fake"})        # None is not "none"
 
     def test_punctuation_splits_words(self):
         self.assertEqual(ww.tokenize("check-in, (refund)/invoice."), {"check", "refund", "invoice"})

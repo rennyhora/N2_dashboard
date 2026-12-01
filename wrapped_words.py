@@ -16,7 +16,8 @@ repeats a word ten times counts once) and filtered:
     part of the display names of the people in the data (see name_words), so a
     colleague's own name can never appear in the cloud.
 
-Possessives ("customer's", "customer\u2019s") count as the bare word.
+Possessives ("customer's", "customer\u2019s") count as the bare word: tokens split on the
+apostrophe, and the stray one-letter "s" is dropped by the length limit.
 """
 
 import math
@@ -34,7 +35,6 @@ MIN_WORDS_TO_SHOW = 8       # fewer survivors than this: the card is skipped
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _EMAIL = re.compile(r"\S+@\S+\.\S+")
 _JIRA_KEY = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+\b")
-_POSSESSIVE = re.compile(r"['\u2019]s\b", re.IGNORECASE)
 _NAME_SPLIT = re.compile(r"[\s.\-'\u2019]+")
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 
@@ -72,7 +72,6 @@ def tokenize(text):
     text = _URL.sub(" ", str(text))
     text = _EMAIL.sub(" ", text)
     text = _JIRA_KEY.sub(" ", text)
-    text = _POSSESSIVE.sub("", text)
     words = set()
     for token in _TOKEN.findall(text.casefold()):
         if (MIN_WORD_LEN <= len(token) <= MAX_WORD_LEN
@@ -113,6 +112,8 @@ def name_words(display_names):
     """
     parts = set()
     for name in display_names:
+        if not isinstance(name, str):
+            continue
         for part in _NAME_SPLIT.split(str(name).casefold()):
             if len(part) >= MIN_WORD_LEN:
                 parts.add(part)
