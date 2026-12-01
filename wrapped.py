@@ -6,14 +6,18 @@ Two layers, deliberately kept apart (same split as report.py):
   * compute_wrapped()  — pure function: Jira-shaped issue dicts in, a plain
     stats dict out. Field accessors (is_retained, get_squad, ...) are injected
     via `acc`, so this module never imports app.py.
+  * wrapped_words.py   — the summary tokenizer and word filters behind the word cloud.
   * card builders      — stats dict in, an HTML string out (one per card),
     plus render_story() which owns Streamlit navigation. streamlit is imported
     lazily inside render_story(), so everything else runs without it.
 
 Public API:
-    CARD_COUNT                                  # number of cards in the story
+    card_sequence(stats) -> [card id, ...]      # cards shown for these stats (variable)
+    card_count(stats) -> int
     compute_wrapped(issues, year, acc, today=None) -> dict
-    render_card(index, stats, palette=None) -> str      # HTML for card `index`
+    render_card(index, stats, palette=None) -> str      # HTML for card `index` of the sequence
+    compute_yoy(cur, prev) -> dict | None               # year-over-year numbers for the YoY card
+    prior_year_window(year, today) -> (from, to, prev_today)
     story_css() -> str                                  # shared CSS (animations, layout)
     present_css() -> str                                # extra CSS for presentation mode
     KEYS_JS                                             # keyboard/clicker handler script
@@ -30,10 +34,10 @@ Public API:
 
 import html
 import statistics
+import zlib
 from datetime import date
 
-# Number of cards in the story: the length of CARD_BUILDERS (defined below).
-CARD_COUNT = 12
+import wrapped_words
 
 DEFAULT_PALETTE = {
     "dark":       "#1B1340",   # dark purple
@@ -69,6 +73,12 @@ TOP_PEOPLE = 5
 # the stats under "ignored" (kept separate from "app_reporters" and from
 # unassigned/no-reporter, and never counted twice).
 IGNORED_PEOPLE = ("Infra SVC Salesforce Dispatcher",)
+
+# Words left out of the "Your year in words" card (casefolded; matching ignores case).
+# The card already drops stop words, URLs, e-mails, ticket keys, numbers, words seen in
+# fewer than max(5, 0.1%) tickets (so names stay private) and boilerplate seen in more
+# than 40% of tickets. Add anything else that is just noise, e.g. WORD_BLOCKLIST = ("fwd", "urgent").
+WORD_BLOCKLIST = ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -131,13 +141,60 @@ def _ranked(counter, total, limit):
             for n, c in rows]
 
 
-def compute_wrapped(issues, year, acc, today=None):
+def _period_days(year, today):
+    """Calendar days the story covers: the whole year, or Jan 1 .. `today` inclusive."""
+    last = min(today, date(year, 12, 31))
+    return max((last - date(year, 1, 1)).days + 1, 0)
+
+
+def _trim(x):
+    """One decimal, with a trailing ".0" dropped."""
+    text = f"{x:.1f}"
+    return text[:-2] if text.endswith(".0") else text
+
+
+def fmt_interval(hours):
+    """Words for 'one ticket every ...': minutes, hours or days (None if no interval)."""
+    if hours is None or hours <= 0:
+        return None
+    if hours < 1:
+        minutes = max(1, round(hours * 60))
+        if minutes < 60:
+            return "minute" if minutes == 1 else f"{minutes} minutes"
+        hours = 1.0
+    if round(hours, 1) < 24:
+        h = round(hours, 1)
+        return "hour" if h == 1 else f"{_trim(h)} hours"
+    d = round(hours / 24, 1)
+    return "day" if d == 1 else f"{_trim(d)} days"
+
+
+def _top_known(pairs):
+    """Most frequent name that is not UNKNOWN as {"name","count"}, ties by name; None if none."""
+    counts = {}
+    for name in pairs:
+        if name != UNKNOWN:
+            counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return None
+    name, count = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+    return {"name": name, "count": count}
+
+
+def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     """Compute every card's numbers for tickets *created in* `year`.
 
     `today` (a date) only decides whether the year is still in progress; it
     defaults to date.today(). Tickets with a missing `created` value, or one
     parsed to another year, are skipped. A `created` value the accessor cannot
     parse raises (e.g. ValueError): the caller is expected to report it.
+
+    `resolved_until` (a date, inclusive, in the ticket's own offset) is for the
+    PRIOR-year side of a year-over-year comparison: a resolution after that day is
+    ignored for the resolution-time stats only (median, fastest, resolved_n), as if
+    the ticket were still open then, so both years' medians cover tickets resolved
+    by the same point of their year. Nothing else changes; None (the default) means
+    "no cutoff".
     """
     today = today or date.today()
     is_retained   = _acc_fn(acc, "is_retained")
@@ -166,12 +223,15 @@ def compute_wrapped(issues, year, acc, today=None):
 
     monthly = [0] * 12
     weekdays = [0] * 7
+    daily, day_attrs = {}, {}    # created date (in the ticket's own offset) -> count / [(tag, squad)]
     squads, tags = {}, {}
     total = done = retained = 0
     sla_available = sla_breached = 0
     res_hours = []
     esc_counts, esc_names = {}, {}
     rep_counts, rep_names = {}, {}
+    word_df = {}      # word -> number of tickets whose summary contains it
+    n2_names = {}     # assignees of retained tickets, only used to keep their names out of the word cloud
     esc_total = esc_unassigned = esc_ignored = esc_app = 0
     rep_missing = rep_app = rep_ignored = 0
 
@@ -183,6 +243,10 @@ def compute_wrapped(issues, year, acc, today=None):
         total += 1
         monthly[created.month - 1] += 1
         weekdays[created.weekday()] += 1
+        for word in wrapped_words.tokenize(fields.get("summary")):
+            word_df[word] = word_df.get(word, 0) + 1
+        day = created.date()
+        daily[day] = daily.get(day, 0) + 1
         if is_done(issue):
             done += 1
         was_retained = is_retained(issue)
@@ -192,6 +256,13 @@ def compute_wrapped(issues, year, acc, today=None):
         squads[squad] = squads.get(squad, 0) + 1
         tag = get_issue_tag(issue)
         tags[tag] = tags.get(tag, 0) + 1
+        day_attrs.setdefault(day, []).append((tag, squad))
+
+        # N2 people (assignees of RETAINED tickets): collected only so their names never show in the cloud.
+        if was_retained and get_assignee:
+            who = _person(get_assignee(issue))
+            if who and not who["is_app"] and _norm_name(who["name"]) not in ignored:
+                n2_names.setdefault(who["id"], who["name"])
 
         # People cards: who received our escalations / who opened the tickets.
         if not was_retained:
@@ -228,7 +299,12 @@ def compute_wrapped(issues, year, acc, today=None):
         if fields.get("resolutiondate"):
             h = hours_between(fields.get("created"), fields.get("resolutiondate"))
             if h is not None and h >= 0:
-                res_hours.append(h)
+                late = False
+                if resolved_until is not None:
+                    done_at = parse_dt(fields.get("resolutiondate"))
+                    late = done_at is not None and done_at.date() > resolved_until
+                if not late:
+                    res_hours.append(h)
 
     busiest_month = busiest_weekday = None
     if total:
@@ -236,6 +312,38 @@ def compute_wrapped(issues, year, acc, today=None):
         busiest_month = {"index": m + 1, "name": MONTH_NAMES[m], "count": monthly[m]}
         w = _first_max(weekdays)
         busiest_weekday = {"index": w, "name": WEEKDAY_NAMES[w], "count": weekdays[w]}
+
+    # Day of Chaos: the single calendar day with the most tickets (ties: earliest).
+    # ALL tickets count, automation-created ones included: this is about load.
+    period_days = _period_days(year, today)
+    chaos = None
+    if total:
+        best = max(daily, key=lambda d: (daily[d], -d.toordinal()))
+        per_day = (total / period_days) if period_days else 0.0
+        attrs = day_attrs[best]
+        chaos = {
+            "date": best.isoformat(),
+            "label": f"{WEEKDAY_NAMES[best.weekday()]}, {best.day} {MONTH_NAMES[best.month - 1]}",
+            "weekday": WEEKDAY_NAMES[best.weekday()],
+            "count": daily[best],
+            "per_day": per_day,
+            "ratio": (daily[best] / per_day) if per_day else None,
+            "top_tag": _top_known(t for t, _ in attrs),
+            "top_squad": _top_known(q for _, q in attrs),
+        }
+    # 24/7 elapsed time: Jan 1 00:00 to the end of the year, or to the end of `today`.
+    interval_hours = (period_days * 24 / total) if (total and period_days) else None
+
+    # People's own names never appear in the cloud (customers and noise: WORD_BLOCKLIST).
+    people = wrapped_words.name_words(list(rep_names.values()) + list(esc_names.values())
+                                      + list(n2_names.values()))
+    top_words = wrapped_words.select_words(word_df, total, tuple(WORD_BLOCKLIST) + tuple(people))
+    words = {
+        "available": len(top_words) >= wrapped_words.MIN_WORDS_TO_SHOW,
+        "tickets": total,
+        "min_docs": wrapped_words.doc_frequency_bounds(total)[0],
+        "top": [{"word": w, "count": c} for w, c in top_words],
+    }
 
     median_h = statistics.median(res_hours) if res_hours else None
     fastest_h = min(res_hours) if res_hours else None
@@ -247,7 +355,13 @@ def compute_wrapped(issues, year, acc, today=None):
         "months_elapsed": months_elapsed,
         "total": total,
         "done": done,
-        "avg_per_month": (total / months_elapsed) if months_elapsed else 0.0,
+        "avg_per_month": (total / months_elapsed) if months_elapsed else 0.0,   # kept for callers; not displayed
+        "period_days": period_days,
+        # last day the story covers: Dec 31 of a completed year, `today` otherwise
+        "period_end": min(today, date(year, 12, 31)).isoformat(),
+        "ticket_interval": {"hours": interval_hours, "label": fmt_interval(interval_hours)},
+        "day_of_chaos": chaos,
+        "words": words,
         "monthly": monthly,
         "busiest_month": busiest_month,
         "retention": {
@@ -269,6 +383,8 @@ def compute_wrapped(issues, year, acc, today=None):
             "compliance": _pct(sla_met, sla_available) if sla_available else None,
         },
         "tags": _ranked(tags, total, TOP_TAGS),
+        # every tag sharing the top count (tags[] is cut at TOP_TAGS), for the YoY "new #1" test
+        "tag_leaders": sorted(t for t, c in tags.items() if c == max(tags.values())) if tags else [],
         "squads": _ranked(squads, total, TOP_SQUADS),
         "weekdays": weekdays,
         "busiest_weekday": busiest_weekday,
@@ -297,13 +413,100 @@ def compute_wrapped(issues, year, acc, today=None):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Year over year (pure)
+# ─────────────────────────────────────────────────────────────────────────────
+def prior_year_window(year, today):
+    """(from_date, to_date, prev_today) of the SAME dates one year earlier.
+
+    A completed year compares Jan 1 .. Dec 31 against the year before; a year in
+    progress compares Jan 1 .. today's month/day against the same month/day a year
+    earlier. Feb 29 falls back to Feb 28 when the prior year has no leap day.
+    `prev_today` is what to pass as `today` to compute_wrapped for the prior year.
+    """
+    end = min(today, date(year, 12, 31))
+    try:
+        prev_end = date(year - 1, end.month, end.day)
+    except ValueError:                       # Feb 29 -> a non-leap prior year
+        prev_end = date(year - 1, end.month, 28)
+    return date(year - 1, 1, 1), prev_end, prev_end
+
+
+def prior_resolution_cutoff(year, today):
+    """`resolved_until` for the prior-year stats, or None when it adds nothing.
+
+    For a year in progress the current median only holds tickets resolved by today,
+    so the prior year is cut at the same month/day (its end date). For a completed
+    year both windows are whole years and nothing is cut.
+    """
+    if today >= date(year, 12, 31):
+        return None
+    return prior_year_window(year, today)[2]
+
+
+def _signed_pct(cur, prev):
+    """Whole-number % change of cur vs prev, or None when prev is 0/missing."""
+    if cur is None or not prev:
+        return None
+    return round((cur - prev) * 100 / prev)
+
+
+def compute_yoy(cur, prev):
+    """Year-over-year numbers for the YoY card, from two compute_wrapped() results.
+
+    `prev` is the prior year over the SAME dates (see prior_year_window). Returns
+    None when there is no prior data at all; otherwise a dict whose "usable" flag
+    says whether the card should be shown (both years need tickets). Percentages
+    are None where the prior value is 0 or missing (never a division by zero).
+    """
+    if not cur or not prev:
+        return None
+    total, prev_total = cur.get("total", 0), prev.get("total", 0)
+    pct = _signed_pct(total, prev_total)
+    res_cur = (cur.get("resolution") or {}).get("median_hours")
+    res_prev = (prev.get("resolution") or {}).get("median_hours")
+    res_pct = _signed_pct(res_cur, res_prev)
+    rate_cur = (cur.get("retention") or {}).get("rate", 0)
+    rate_prev = (prev.get("retention") or {}).get("rate", 0)
+    tag_cur = (cur.get("tags") or [{}])[0].get("name")
+    tag_prev = (prev.get("tags") or [{}])[0].get("name")
+    leaders_cur = set(cur.get("tag_leaders") or ([tag_cur] if tag_cur else []))
+    leaders_prev = set(prev.get("tag_leaders") or ([tag_prev] if tag_prev else []))
+    # "New #1" only for a genuine change: this year's leader is a real tag and is not
+    # among the tags that led (or tied for the lead) last year, nor the other way round.
+    # A tie flip, or an "Unknown" on either side, is not news.
+    new_top_tag = bool(tag_cur and tag_prev and UNKNOWN not in leaders_cur | leaders_prev
+                       and not (leaders_cur & leaders_prev))
+    end = date.fromisoformat(cur["period_end"]) if cur.get("period_end") else None
+    return {
+        "usable": bool(total and prev_total),
+        "year": cur.get("year"),
+        "prev_year": prev.get("year"),
+        "partial": bool(cur.get("partial")),
+        "window": f"Jan 1 - {MONTH_ABBR[end.month - 1]} {end.day}" if end else "",
+        "volume": {"cur": total, "prev": prev_total, "delta": total - prev_total, "pct": pct,
+                   "direction": "flat" if not pct else ("up" if pct > 0 else "down")},
+        "retention": {"cur": rate_cur, "prev": rate_prev, "delta_pp": rate_cur - rate_prev},
+        "resolution": {"cur_hours": res_cur, "prev_hours": res_prev, "pct": res_pct,
+                       "cur_label": (cur.get("resolution") or {}).get("median_label", "—"),
+                       "prev_label": (prev.get("resolution") or {}).get("median_label", "—")},
+        "top_tag": {"cur": tag_cur, "prev": tag_prev, "new_top_tag": new_top_tag,
+                    "cur_unknown": tag_cur == UNKNOWN},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # HTML helpers
 # ─────────────────────────────────────────────────────────────────────────────
 # NOTE: every builder returns ONE line of HTML with no blank lines or leading
 # indentation — Streamlit's markdown parser would otherwise treat indented or
 # blank-line-separated chunks as code blocks / paragraphs.
 def _esc(value):
-    return html.escape(str(value), quote=True)
+    """HTML-escape, and collapse any whitespace run (newlines included) to one space.
+
+    Ticket-derived strings can contain newlines; a blank line would end the raw-HTML
+    block in Streamlit's markdown parser, so everything shown goes through here.
+    """
+    return html.escape(" ".join(str(value).split()), quote=True)
 
 
 def _num(n):
@@ -341,42 +544,48 @@ def _chip(text, p):
     return f'<span class="wr-chip" style="background:{p["lime"]};color:{p["dark"]}">{_esc(text)}</span>'
 
 
-def _dots(index, fg):
+def _dots(index, count, fg):
     dots = "".join(
         f'<i class="wr-dot{" wr-dot-on" if k <= index else ""}" style="background:{fg}"></i>'
-        for k in range(CARD_COUNT)
+        for k in range(count)
     )
     return f'<div class="wr-dots">{dots}</div>'
 
 
-# card index -> (gradient stops, foreground colour, accent colour) as palette keys
-_THEMES = [
-    (("dark", "medium", "main"),        "bg",   "lime"),     # 1 intro
-    (("magenta", "medium", "dark"),     "bg",   "lime"),     # 2 total
-    (("lime", "bg"),                    "dark", "magenta"),  # 3 busiest month
-    (("green_dark", "green"),           "bg",   "lime"),     # 4 retention
-    (("dark", "medium"),                "bg",   "main"),     # 5 speed
-    (("medium", "magenta"),             "bg",   "lime"),     # 6 SLA
-    (("main", "medium"),                "bg",   "lime"),     # 7 tag
-    (("dark", "green_dark"),            "bg",   "lime"),     # 8 squads
-    (("green_dark", "medium"),          "bg",   "light"),    # 9 escalation target
-    (("magenta", "dark"),               "bg",   "lime"),     # 10 top reporter
-    (("light", "main"),                 "dark", "magenta"),  # 11 weekday
-    (("dark", "medium", "magenta"),     "bg",   "lime"),     # 12 recap
-]
+# card id -> (gradient stops, foreground colour, accent colour) as palette keys
+_THEMES = {
+    "intro":      (("dark", "medium", "main"),        "bg",   "lime"),
+    "total":      (("magenta", "medium", "dark"),     "bg",   "lime"),
+    "yoy":        (("dark", "medium", "main"),        "bg",   "light"),    # neutral: no green/red
+    "month":      (("lime", "bg"),                    "dark", "magenta"),
+    "retention":  (("green_dark", "green"),           "bg",   "lime"),
+    "resolution": (("dark", "medium"),                "bg",   "main"),
+    "sla":        (("medium", "magenta"),             "bg",   "lime"),
+    "tag":        (("main", "medium"),                "bg",   "lime"),
+    "squads":     (("dark", "green_dark"),            "bg",   "lime"),
+    "escalation": (("green_dark", "medium"),          "bg",   "light"),
+    "reporter":   (("magenta", "dark"),               "bg",   "lime"),
+    "chaos":      (("light", "main"),                 "dark", "magenta"),
+    "words":      (("medium", "dark"),                "bg",   "lime"),
+    "recap":      (("dark", "medium", "magenta"),     "bg",   "lime"),
+}
 
 
-def _shell(index, eyebrow, inner, p):
-    stops, fg_key, accent_key = _THEMES[index]
+def _shell(stats, card_id, eyebrow, inner, p, extra_style=""):
+    """Card frame. The "n / N" counter and the dots follow the story's real sequence."""
+    # A builder called directly for a card the sequence skipped still renders (counted in).
+    seq = [c for c in CARD_ORDER if c == card_id or _card_available(c, stats)]
+    index, count = seq.index(card_id), len(seq)
+    stops, fg_key, accent_key = _THEMES[card_id]
     fg, accent = p[fg_key], p[accent_key]
     gradient = f'linear-gradient(145deg,{",".join(p[s] for s in stops)})'
     return (
-        f'<div class="wr-card" data-card="{index + 1}" '
-        f'style="background:{gradient};color:{fg};--wr-accent:{accent}">'
+        f'<div class="wr-card" data-card="{index + 1}" data-card-id="{card_id}" '
+        f'style="background:{gradient};color:{fg};--wr-accent:{accent}' + (f";{extra_style}" if extra_style else "") + '">'
         f'<div class="wr-top"><span class="wr-eyebrow">{_esc(eyebrow)}</span>'
-        f'<span class="wr-count">{index + 1} / {CARD_COUNT}</span></div>'
+        f'<span class="wr-count">{index + 1} / {count}</span></div>'
         f'<div class="wr-body">{inner}</div>'
-        f'{_dots(index, fg)}'
+        f'{_dots(index, count, fg)}'
         f'</div>'
     )
 
@@ -395,19 +604,77 @@ def card_intro(stats, palette=None):
         f'<div class="wr-sub">{sub}</div>'
         f'<div class="wr-sub wr-dim">CX Tech N2 · Wellhub</div>'
     )
-    return _shell(0, "Welcome", inner, p)
+    return _shell(stats, "intro", "Welcome", inner, p)
 
 
 def card_total(stats, palette=None):
     p = _pal(palette)
-    avg = stats["avg_per_month"]
-    avg_txt = f"{avg:,.1f}" if avg < 10 else f"{avg:,.0f}"
+    label = (stats.get("ticket_interval") or {}).get("label")
+    if label:
+        sub = f'<div class="wr-sub">That\'s one ticket every <b>{_esc(label)}</b>, day and night.</div>'
+    else:
+        sub = ""
     inner = (
         f'<div class="wr-hero">{_num(stats["total"])}</div>'
         f'<div class="wr-title">tickets handled {_span(stats)} {_esc(stats["year"])}</div>'
-        f'<div class="wr-sub">That\'s about <b>{avg_txt}</b> a month.</div>'
+        + sub
     )
-    return _shell(1, "Total volume", inner, p)
+    return _shell(stats, "total", "Total volume", inner, p)
+
+
+def _signed(n):
+    """+1,234 / \u22121,234 / 0 (a real minus sign, not a hyphen)."""
+    return f"+{n:,}" if n > 0 else (f"\u2212{abs(n):,}" if n < 0 else "0")
+
+
+def card_yoy(stats, palette=None):
+    p = _pal(palette)
+    y = stats.get("yoy") or {}
+    vol = y.get("volume") or {}
+    pct = vol.get("pct") or 0
+    arrow = {"up": "\u2191", "down": "\u2193"}.get(vol.get("direction"), "\u2192")
+    prev_year = y.get("prev_year")
+    if y.get("partial"):
+        window = f'{y.get("window", "")}, vs the same days in {prev_year}'
+    else:
+        window = f'The full year {y.get("year")}, vs the full year {prev_year}'
+    tiles = []
+    ret = y.get("retention") or {}
+    dpp = ret.get("delta_pp", 0)
+    tiles.append(("0 pp" if not dpp else f"{_signed(dpp)} pp",
+                  f'Retention · {ret.get("prev", 0)}% \u2192 {ret.get("cur", 0)}%'))
+    res = y.get("resolution") or {}
+    rp = res.get("pct")
+    if rp is None:
+        res_txt = "\u2014"
+    elif rp == 0:
+        res_txt = "about the same"
+    else:
+        res_txt = f'{abs(rp)}% {"faster" if rp < 0 else "slower"}'
+    tiles.append((res_txt, "Median resolution"))
+    tag = y.get("top_tag") or {}
+    tiles = [(_esc(v), lab) for v, lab in tiles]
+    if tag.get("cur"):
+        if tag.get("new_top_tag"):
+            label = "New #1 issue tag"
+        elif tag.get("cur") == tag.get("prev"):
+            label = "Top issue tag, same as last year"
+        else:
+            label = "Top issue tag"
+        name = _esc(tag["cur"]) + (" " + _chip("no tag set", p) if tag.get("cur_unknown") else "")
+        tiles.append((name, label))
+    grid = "".join(f'<div class="wr-tile"><b>{v}</b><span>{_esc(lab)}</span></div>' for v, lab in tiles)
+    delta = vol.get("delta", 0)
+    inner = (
+        f'<div class="wr-hero"><span class="wr-arrow">{arrow}</span>'
+        f'{"0" if not pct else _signed(pct)}%</div>'
+        f'<div class="wr-title">tickets compared to last year</div>'
+        f'<div class="wr-sub"><b>{_num(vol.get("cur", 0))}</b> vs <b>{_num(vol.get("prev", 0))}</b> tickets '
+        f'({_signed(delta)})</div>'
+        f'<div class="wr-sub wr-dim">{_esc(window)}</div>'
+        f'<div class="wr-grid wr-grid-3">{grid}</div>'
+    )
+    return _shell(stats, "yoy", "Compared to last year", inner, p)
 
 
 def card_busiest_month(stats, palette=None):
@@ -422,7 +689,7 @@ def card_busiest_month(stats, palette=None):
         )
     else:
         inner = '<div class="wr-title">No tickets yet — no busiest month to crown.</div>'
-    return _shell(2, "Busiest month", inner, p)
+    return _shell(stats, "month", "Busiest month", inner, p)
 
 
 def card_retention(stats, palette=None):
@@ -434,7 +701,7 @@ def card_retention(stats, palette=None):
         f'<div class="wr-sub"><b>{_num(r["retained"])}</b> retained · '
         f'<b>{_num(r["escalated"])}</b> escalated</div>'
     )
-    return _shell(3, "Retention rate", inner, p)
+    return _shell(stats, "retention", "Retention rate", inner, p)
 
 
 def card_resolution(stats, palette=None):
@@ -453,7 +720,7 @@ def card_resolution(stats, palette=None):
             '<div class="wr-title">No resolved tickets to time yet.</div>'
             '<div class="wr-sub">Check back once some tickets are closed.</div>'
         )
-    return _shell(4, "Resolution speed", inner, p)
+    return _shell(stats, "resolution", "Resolution speed", inner, p)
 
 
 def card_sla(stats, palette=None):
@@ -473,7 +740,7 @@ def card_sla(stats, palette=None):
             f'<div class="wr-title">No SLA was tracked on {_esc(stats["year"])} tickets.</div>'
             '<div class="wr-sub">Nothing to measure here — on to the next one.</div>'
         )
-    return _shell(5, "SLA compliance", inner, p)
+    return _shell(stats, "sla", "SLA compliance", inner, p)
 
 
 def card_tag(stats, palette=None):
@@ -496,7 +763,7 @@ def card_tag(stats, palette=None):
         )
     else:
         inner = '<div class="wr-title">No tags to rank yet.</div>'
-    return _shell(6, "Top issue tag", inner, p)
+    return _shell(stats, "tag", "Top issue tag", inner, p)
 
 
 def card_squads(stats, palette=None):
@@ -524,10 +791,10 @@ def card_squads(stats, palette=None):
         )
     else:
         inner = '<div class="wr-title">No squads to rank yet.</div>'
-    return _shell(7, "Top squads", inner, p)
+    return _shell(stats, "squads", "Top squads", inner, p)
 
 
-def _people_card(index, eyebrow, people, p, tagline, unit, share_text, fallback, footnote=""):
+def _people_card(stats, card_id, eyebrow, people, p, tagline, unit, share_text, fallback, footnote=""):
     """Podium layout: the #1 person as a hero, then ranks 2-5 as bars."""
     if not people:
         title, sub = fallback
@@ -536,7 +803,7 @@ def _people_card(index, eyebrow, people, p, tagline, unit, share_text, fallback,
             f'<div class="wr-title wr-title-lg">{_esc(title)}</div>'
             f'<div class="wr-sub">{_esc(sub)}</div>'
         )
-        return _shell(index, eyebrow, inner, p)
+        return _shell(stats, card_id, eyebrow, inner, p)
     top = people[0]
     peak = top["count"] or 1
     rows = []
@@ -558,7 +825,7 @@ def _people_card(index, eyebrow, people, p, tagline, unit, share_text, fallback,
         + "".join(rows)
         + (f'<div class="wr-foot">{_esc(footnote)}</div>' if footnote else "")
     )
-    return _shell(index, eyebrow, inner, p)
+    return _shell(stats, card_id, eyebrow, inner, p)
 
 
 def _plural(n, one, many):
@@ -586,7 +853,7 @@ def card_escalation_target(stats, palette=None):
     if automation:
         parts.append(f"{_plural(automation, 'automation ticket', 'automation tickets')} not ranked")
     note = ("; ".join(parts) + ".") if parts else ""
-    return _people_card(8, "Who we asked for help the most", et.get("people") or [], p,
+    return _people_card(stats, "escalation", "Who we asked for help the most", et.get("people") or [], p,
                         "was our most-called escalation partner 🤝",
                         "escalations", "of everything we escalated", fallback, note)
 
@@ -605,24 +872,101 @@ def card_top_reporter(stats, palette=None):
     if tr.get("no_reporter"):
         parts.append(f"{_plural(tr['no_reporter'], 'ticket', 'tickets')} with no reporter not ranked")
     note = ("; ".join(parts) + ".") if parts else ""
-    return _people_card(9, "Who opens the most Jira", tr.get("people") or [], p,
+    return _people_card(stats, "reporter", "Who opens the most Jira", tr.get("people") or [], p,
                         "keeps the queue interesting 🎫",
                         "tickets opened", "of all tickets", fallback, note)
 
 
-def card_weekday(stats, palette=None):
+def _ratio_text(ratio):
+    """'7.8 times a normal day', or a plain phrase when the day was barely above average."""
+    if ratio is None:
+        return ""
+    r = round(ratio, 1)
+    if r <= 1.0:
+        return "a day just like any other"
+    return f"{_trim(r)} times a normal day"
+
+
+def card_chaos(stats, palette=None):
     p = _pal(palette)
+    c = stats.get("day_of_chaos")
+    if not c:
+        inner = '<div class="wr-title">No tickets yet — no day of chaos to crown.</div>'
+        return _shell(stats, "chaos", "Day of Chaos", inner, p, extra_style="--wr-tile:rgba(27,19,64,.09)")
+    ratio = _ratio_text(c.get("ratio"))
+    tiles = []
+    for what, key in (("Top tag", "top_tag"), ("Top squad", "top_squad")):
+        top = c.get(key)
+        if top:
+            tiles.append(f'<div class="wr-tile"><b>{_esc(top["name"])}</b>'
+                         f'<span>{what} · {_plural(top["count"], "ticket", "tickets")}</span></div>')
+    drivers = f'<div class="wr-grid wr-grid-2">{"".join(tiles)}</div>' if tiles else ""
     bw = stats.get("busiest_weekday")
-    if bw:
-        inner = (
-            f'<div class="wr-hero wr-hero-text">{_esc(bw["name"])}s</div>'
-            f'<div class="wr-title"><b>{_num(bw["count"])}</b> tickets landed on your busiest day</div>'
-            + _bars(stats["weekdays"], WEEKDAY_ABBR, bw["index"],
-                    base=p["medium"], hi=p["magenta"], text=p["dark"])
-        )
+    weekday = (f'<div class="wr-sub wr-dim">{_esc(bw["name"])}s are your busiest weekday '
+               f'({_plural(bw["count"], "ticket", "tickets")})</div>') if bw else ""
+    inner = (
+        f'<div class="wr-chaos-date">{_esc(c["label"])}</div>'
+        f'<div class="wr-hero">{_num(c["count"])}</div>'
+        f'<div class="wr-title"><b>tickets in a single day</b>'
+        + (f' · {_esc(ratio)}' if ratio else "") + '</div>'
+        + drivers + weekday
+    )
+    return _shell(stats, "chaos", "Day of Chaos", inner, p, extra_style="--wr-tile:rgba(27,19,64,.09)")
+
+
+_WORD_COLORS = ("lime", "light", "bg", "main", "magenta_lt")   # all readable on the dark card
+WORD_BUCKETS = 6
+# Layout guards so the cloud always fits in present mode (measured at 1024x768 and 1280x720
+# with 30 words of up to 24 characters): the words drawn have a total character budget, and
+# longer words are capped to smaller size buckets.
+WORD_CLOUD_CHAR_BUDGET = 260
+_LONG_WORD_BUCKET_CAPS = ((16, 1), (12, 2), (9, 3))      # (longer than N chars, biggest bucket allowed)
+
+
+def _word_bucket(count, lo, hi, length=0):
+    """0..WORD_BUCKETS-1 by square-root scale between the rarest and commonest shown word."""
+    if hi <= lo:
+        bucket = WORD_BUCKETS // 2
     else:
-        inner = '<div class="wr-title">No tickets yet — no busiest day to crown.</div>'
-    return _shell(10, "Busiest day of the week", inner, p)
+        t = (count ** 0.5 - lo ** 0.5) / (hi ** 0.5 - lo ** 0.5)
+        bucket = min(WORD_BUCKETS - 1, int(t * WORD_BUCKETS))
+    for longer_than, cap in _LONG_WORD_BUCKET_CAPS:
+        if length > longer_than:
+            return min(bucket, cap)
+    return bucket
+
+
+def _words_to_draw(top):
+    """The best-ranked words that fit the character budget (never fewer than the card's minimum)."""
+    shown, chars = [], 0
+    for x in top[:wrapped_words.TOP_WORDS]:
+        chars += len(x["word"])
+        if chars > WORD_CLOUD_CHAR_BUDGET and len(shown) >= wrapped_words.MIN_WORDS_TO_SHOW:
+            break
+        shown.append(x)
+    return shown
+
+
+def card_words(stats, palette=None):
+    p = _pal(palette)
+    w = stats.get("words") or {}
+    top = _words_to_draw(w.get("top") or [])    # bounded, whatever the caller passes
+    counts = [x["count"] for x in top]
+    lo, hi = (min(counts), max(counts)) if counts else (0, 0)
+    # A stable pseudo-random order (CRC32 of the word, never Python's per-run hash()) mixes
+    # big and small words the same way every time, so tests and screenshots stay stable.
+    shuffled = sorted(top, key=lambda x: (zlib.crc32(x["word"].encode("utf-8")), x["word"]))
+    spans = "".join(
+        f'<span class="wr-w wr-w{_word_bucket(x["count"], lo, hi, len(x["word"]))}" '
+        f'style="color:{p[_WORD_COLORS[zlib.crc32(x["word"].encode("utf-8")) % len(_WORD_COLORS)]]}" '
+        f'title="{_esc(x["word"])}: {_plural(x["count"], "ticket", "tickets")}">{_esc(x["word"])}</span>'
+        for x in shuffled
+    )
+    best = top[0] if top else None
+    callout = (f'<div class="wr-title">The word of the year: <b>{_esc(best["word"])}</b>, '
+               f'in {_plural(best["count"], "ticket", "tickets")}</div>') if best else ""
+    inner = f'<div class="wr-cloud">{spans}</div>{callout}'
+    return _shell(stats, "words", "Your year in words", inner, p)
 
 
 def card_recap(stats, palette=None):
@@ -650,7 +994,7 @@ def card_recap(stats, palette=None):
         f'<div class="wr-grid">{grid}</div>'
         f'<div class="wr-sub">{closing}</div>'
     )
-    return _shell(CARD_COUNT - 1, "That's a wrap", inner, p)
+    return _shell(stats, "recap", "That's a wrap", inner, p)
 
 
 def card_empty(stats, palette=None):
@@ -670,18 +1014,42 @@ def card_empty(stats, palette=None):
     )
 
 
-CARD_BUILDERS = [
-    card_intro, card_total, card_busiest_month, card_retention, card_resolution,
-    card_sla, card_tag, card_squads, card_escalation_target, card_top_reporter,
-    card_weekday, card_recap,
-]
-assert len(CARD_BUILDERS) == CARD_COUNT == len(_THEMES)
+# The story is a sequence of card ids; a card whose data is missing is skipped,
+# so the number of cards varies (see card_sequence).
+CARD_ORDER = ["intro", "total", "yoy", "month", "retention", "resolution", "sla",
+              "tag", "squads", "escalation", "reporter", "chaos", "words", "recap"]
+CARD_BUILDERS = {
+    "intro": card_intro, "total": card_total, "yoy": card_yoy, "month": card_busiest_month,
+    "retention": card_retention, "resolution": card_resolution, "sla": card_sla,
+    "tag": card_tag, "squads": card_squads, "escalation": card_escalation_target,
+    "reporter": card_top_reporter, "chaos": card_chaos,
+    "words": card_words, "recap": card_recap,
+}
+assert set(CARD_ORDER) == set(CARD_BUILDERS) == set(_THEMES)
+
+
+def _card_available(card_id, stats):
+    if card_id == "yoy":
+        return bool((stats.get("yoy") or {}).get("usable"))
+    if card_id == "words":
+        return bool((stats.get("words") or {}).get("available"))
+    return True
+
+
+def card_sequence(stats):
+    """Ids of the cards to show for `stats`, in order (optional cards drop out)."""
+    return [c for c in CARD_ORDER if _card_available(c, stats)]
+
+
+def card_count(stats):
+    return len(card_sequence(stats))
 
 
 def render_card(index, stats, palette=None):
-    """HTML for the 0-based card `index` (clamped into range)."""
-    index = max(0, min(int(index), CARD_COUNT - 1))
-    return CARD_BUILDERS[index](stats, palette)
+    """HTML for the 0-based card `index` of the story (clamped into range)."""
+    seq = card_sequence(stats)
+    index = max(0, min(int(index), len(seq) - 1))
+    return CARD_BUILDERS[seq[index]](stats, palette)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -743,7 +1111,15 @@ def story_css():
   .wr-rank-count { font-size: 20px; font-weight: 800; text-align: right; }
   .wr-rank-count small { display: block; font-size: 11px; font-weight: 600; opacity: .7; }
   .wr-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-  .wr-tile { background: rgba(255,255,255,.12); border-radius: 16px; padding: 14px 16px; animation: wr-rise .5s ease-out .5s both; }
+  .wr-grid-2 { grid-template-columns: repeat(2, 1fr); }
+  .wr-grid-3 { grid-template-columns: repeat(3, 1fr); }
+  .wr-cloud { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; align-content: center; gap: 6px 18px; text-align: center; }
+  .wr-w { font-weight: 800; line-height: 1.1; max-width: 100%; overflow-wrap: anywhere; animation: wr-pop .6s cubic-bezier(.2,1.4,.4,1) .3s both; }
+  .wr-w0 { font-size: 15px; font-weight: 700; opacity: .85; } .wr-w1 { font-size: 19px; } .wr-w2 { font-size: 24px; }
+  .wr-w3 { font-size: 30px; } .wr-w4 { font-size: 38px; } .wr-w5 { font-size: 48px; font-weight: 900; }
+  .wr-arrow { font-weight: 800; margin-right: .08em; color: var(--wr-accent); }
+  .wr-chaos-date { font-size: clamp(26px, 6vw, 44px); font-weight: 900; line-height: 1.05; letter-spacing: -.02em; overflow-wrap: anywhere; animation: wr-pop .7s cubic-bezier(.2,1.4,.4,1) .15s both; }
+  .wr-tile { background: var(--wr-tile, rgba(255,255,255,.12)); border-radius: 16px; padding: 14px 16px; animation: wr-rise .5s ease-out .5s both; }
   .wr-tile b { display: block; font-size: 26px; font-weight: 900; overflow-wrap: anywhere; }
   .wr-tile span { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; opacity: .75; }
   .wr-dots { display: flex; gap: 6px; justify-content: center; padding-top: 6px; }
@@ -926,6 +1302,13 @@ def present_css():
   .wr-card .wr-rank-count { font-size: clamp(20px, min(2.6vw, 4vh), 44px); }
   .wr-card .wr-rank-count small { font-size: clamp(11px, min(1.2vw, 1.9vh), 19px); }
   .wr-card .wr-grid { grid-template-columns: repeat(3, 1fr); gap: clamp(8px, 1.4vh, 16px); }
+  .wr-card .wr-grid-2 { grid-template-columns: repeat(2, 1fr); }
+  .wr-card .wr-grid-3 { grid-template-columns: repeat(3, 1fr); }
+  .wr-card .wr-chaos-date { font-size: clamp(28px, min(4.6vw, 7vh), 72px); }
+  .wr-card .wr-cloud { gap: clamp(4px, .8vh, 12px) clamp(12px, 1.6vw, 30px); }
+  .wr-card .wr-w0 { font-size: clamp(14px, min(1.5vw, 2.6vh), 30px); } .wr-card .wr-w1 { font-size: clamp(17px, min(1.9vw, 3.3vh), 38px); }
+  .wr-card .wr-w2 { font-size: clamp(20px, min(2.4vw, 4.2vh), 48px); } .wr-card .wr-w3 { font-size: clamp(24px, min(3vw, 5.2vh), 62px); }
+  .wr-card .wr-w4 { font-size: clamp(28px, min(3.8vw, 6.6vh), 80px); } .wr-card .wr-w5 { font-size: clamp(34px, min(4.8vw, 8.4vh), 104px); }
   .wr-card .wr-tile { padding: clamp(8px, 1.6vh, 18px) clamp(10px, 1.2vw, 18px); }
   .wr-card .wr-tile b { font-size: clamp(22px, min(3vw, 5vh), 56px); line-height: 1.1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .wr-card .wr-tile span { font-size: clamp(10px, min(1.1vw, 1.8vh), 18px); }
@@ -979,7 +1362,7 @@ def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", ke
     """
     import streamlit as st
 
-    last = CARD_COUNT - 1
+    last = card_count(stats) - 1
     empty = not stats.get("total")
     present = bool(st.session_state.get("wrapped_present")) and not empty
 

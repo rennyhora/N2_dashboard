@@ -101,7 +101,7 @@ BOT = user("acc-bot", "Fake Automation", app=True)
 
 
 def issue(key, created, resolved=None, done=False, retained=False, squad=None,
-          tag=None, sla=None, assignee=None, reporter=None):
+          tag=None, sla=None, assignee=None, reporter=None, summary=None):
     """Build a Jira-shaped issue dict with only the fields app.py reads."""
     fields = {
         "created": created,
@@ -119,6 +119,8 @@ def issue(key, created, resolved=None, done=False, retained=False, squad=None,
         fields["assignee"] = assignee
     if reporter is not None:
         fields["reporter"] = reporter
+    if summary is not None:
+        fields["summary"] = summary
     return {"key": key, "fields": fields}
 
 
@@ -166,3 +168,58 @@ def sample_issues():
         issue("G", "2026-01-01T00:00:00.000+0000", None, squad="New-Squad"),
         issue("H", None, None, squad="No-Date-Squad"),
     ]
+
+
+# Prior-year fixture for the year-over-year card, evaluated for year 2024 with
+# today = date(2024, 12, 31) (the same dates as a completed 2025):
+#   total 4; retained P1, P2, P4 = 3 -> 75%; top tag Old Favourite (3)
+#   resolved hours P1=48, P2=72, P4=24 -> median 48h ("2.0d")
+# Against sample_issues() (total 5, 60%, median 24h, top tag tied Access Problem / Billing Issue)
+# that is: volume +25% (+1), retention -15 pp, median -50% (faster), new #1 tag (Old Favourite
+# led last year and does not appear this year).
+PRIOR_YEAR = 2024
+PRIOR_TODAY = date(2024, 12, 31)
+
+
+def prior_issues():
+    return [
+        issue("P1", "2024-02-05T10:00:00.000+0000", "2024-02-07T10:00:00.000+0000",
+              done=True, retained=True, squad="DOTS-Alpha", tag="Old_Favourite"),
+        issue("P2", "2024-02-06T10:00:00.000+0000", "2024-02-09T10:00:00.000+0000",
+              done=True, retained=True, squad="DOTS-Alpha", tag="Old_Favourite"),
+        issue("P3", "2024-08-01T10:00:00.000+0000", None,
+              done=False, retained=False, squad="Growth-Beta", tag="Old_Favourite"),
+        issue("P4", "2024-09-09T10:00:00.000+0000", "2024-09-10T10:00:00.000+0000",
+              done=True, retained=True, squad="Growth-Beta", tag="Access_Problem"),
+    ]
+
+
+def stats_with_yoy():
+    """sample_issues() stats for 2025 with the YoY block attached (13 cards)."""
+    import wrapped
+    cur = wrapped.compute_wrapped(sample_issues(), YEAR, ACC, today=TODAY)
+    prev = wrapped.compute_wrapped(prior_issues(), PRIOR_YEAR, ACC, today=PRIOR_TODAY)
+    cur["yoy"] = wrapped.compute_yoy(cur, prev)
+    return cur
+
+
+# Word-cloud fixture: 100 tickets created in 2025. Ten "topic" words appear in 10 tickets
+# each and seven "area" words in 14-15 each; "issue" and "customer" are in EVERY ticket
+# (boilerplate, dropped); "Zorblax" (a made-up name) is in one ticket and "Quentin" in four
+# (both below the 5-ticket privacy floor, so they must never surface).
+TOPICS = ["refund", "invoice", "login", "timeout", "checkout", "password", "subscription",
+          "coupon", "booking", "membership"]
+AREAS = ["mobile", "desktop", "partner", "billing", "calendar", "onboarding", "notification"]
+
+
+def word_issues(n=100):
+    out = []
+    for i in range(n):
+        summary = f"{TOPICS[i % 10]} {AREAS[i % 7]} issue for the customer"
+        if i == 0:
+            summary += " Zorblax"
+        if i in (1, 2, 3, 4):
+            summary += " Quentin"
+        out.append(issue(f"W{i}", f"2025-{(i % 12) + 1:02d}-{(i % 27) + 1:02d}T10:00:00.000+0000",
+                         retained=True, squad="Sq", tag="Some_Tag", summary=summary))
+    return out

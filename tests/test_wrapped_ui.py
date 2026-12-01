@@ -50,18 +50,37 @@ class RenderStorySmokeTests(unittest.TestCase):
         self.assertEqual(_button_labels(at), ["← Back", "🖥️ Present", "✕ Close", "Next →"])
         self.assertTrue(at.button(key="wrapped_back").disabled)   # first card
         self.assertFalse(at.button(key="wrapped_next").disabled)
-        self.assertIn(f"1 / {wrapped.CARD_COUNT}", at.markdown[1].value)
+        self.assertIn("1 / 12", at.markdown[1].value)
 
-    def test_next_back_walk_through_all_cards(self):
-        at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY))
-        for step in range(1, wrapped.CARD_COUNT):
+    def _walk(self, stats, n):
+        at = self._app(stats)
+        for step in range(1, n):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
             self.assertEqual(at.session_state["wrapped_idx"], step)
-            self.assertIn(f"{step + 1} / {wrapped.CARD_COUNT}", at.markdown[1].value)
-        self.assertTrue(at.button(key="wrapped_next").disabled)   # last card
+            self.assertIn(f"{step + 1} / {n}", at.markdown[1].value)
+        self.assertTrue(at.button(key="wrapped_next").disabled)   # last card, whatever the count
+        self.assertIn("here's to 2026", at.markdown[1].value)     # the recap is always last
         at.button(key="wrapped_back").click().run()
-        self.assertEqual(at.session_state["wrapped_idx"], wrapped.CARD_COUNT - 2)
+        self.assertEqual(at.session_state["wrapped_idx"], n - 2)
+
+    def test_next_back_walk_through_all_cards_without_yoy(self):
+        self._walk(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY), 12)
+
+    def test_next_back_walk_through_all_cards_with_yoy(self):
+        self._walk(fx.stats_with_yoy(), 13)
+
+    def test_next_back_walk_through_all_fourteen_cards(self):
+        stats = fx.stats_with_yoy()
+        stats["words"] = wrapped.compute_wrapped(fx.word_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)["words"]
+        self._walk(stats, 14)
+
+    def test_stale_index_is_clamped_when_the_story_is_shorter(self):
+        at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY),
+                       wrapped_idx=12)       # an index that only exists in a 13-card story
+        self.assertFalse(at.exception, at.exception)
+        self.assertEqual(at.session_state["wrapped_idx"], 11)
+        self.assertIn("12 / 12", at.markdown[1].value)
 
     def test_close_invokes_callback(self):
         at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY))
@@ -103,12 +122,12 @@ class RenderStorySmokeTests(unittest.TestCase):
         self.assertTrue(at.session_state["closed"])
 
     def test_all_cards_render_in_present_mode(self):
-        at = self._app(wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY))
+        at = self._app(fx.stats_with_yoy())
         at.button(key="wrapped_present_btn").click().run()
-        for step in range(1, wrapped.CARD_COUNT):
+        for step in range(1, 13):
             at.button(key="wrapped_next").click().run()
             self.assertFalse(at.exception, at.exception)
-            self.assertIn(f"{step + 1} / {wrapped.CARD_COUNT}", self._card(at))
+            self.assertIn(f"{step + 1} / 13", self._card(at))
             self.assertTrue(at.session_state["wrapped_present"])
         self.assertIn("100vh", self._css(at))
 

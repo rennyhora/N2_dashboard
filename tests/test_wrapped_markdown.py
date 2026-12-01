@@ -49,6 +49,36 @@ def _people_stats():
     return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
 
 
+def _evil_stats():
+    """Hostile squad/tag names on the Day of Chaos drivers and everywhere else."""
+    issues = [fx.issue(f"E{n}", "2025-04-04T10:00:00.000+0000",
+                       squad="<script>alert(1)</script> *x* _y_ " + "Long-Squad-Name " * 6,
+                       tag="<img src=x onerror=1>\n\nblank line")
+              for n in range(4)]
+    return wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
+
+
+def _evil_yoy_stats():
+    """YoY card with hostile top-tag names this year and last year."""
+    evil = "<script>alert(1)</script> *x* _y_"
+    cur = [fx.issue(f"C{n}", "2025-04-04T10:00:00.000+0000", tag=evil, squad="S") for n in range(3)]
+    prev = [fx.issue(f"V{n}", "2024-04-04T10:00:00.000+0000", tag="<img src=x>\n\nz", squad="S")
+            for n in range(2)]
+    stats = wrapped.compute_wrapped(cur, fx.YEAR, fx.ACC, today=fx.TODAY)
+    old = wrapped.compute_wrapped(prev, fx.PRIOR_YEAR, fx.ACC, today=fx.PRIOR_TODAY)
+    stats["yoy"] = wrapped.compute_yoy(stats, old)
+    return stats
+
+
+def _everything_stats():
+    """Every optional card on: YoY and the word cloud (14 cards)."""
+    stats = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)
+    stats["yoy"] = fx.stats_with_yoy()["yoy"]
+    stats["words"] = wrapped.compute_wrapped(fx.word_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)["words"]
+    assert wrapped.card_count(stats) == 14
+    return stats
+
+
 def assert_style_block_shape(tc, value):
     """Structural check for one markdown value that contains CSS."""
     tc.assertTrue(value.startswith("<style>"), value[:60])
@@ -120,8 +150,10 @@ class CommonMarkParsingTests(unittest.TestCase):
 
     def test_every_card_parses_as_raw_html(self):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
-                             ("people", _people_stats())):
-            for idx in range(wrapped.CARD_COUNT):
+                             ("people", _people_stats()), ("evil", _evil_stats()),
+                             ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats()),
+                             ("words", _everything_stats())):
+            for idx in range(wrapped.card_count(stats)):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))
 
