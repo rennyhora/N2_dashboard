@@ -175,7 +175,7 @@ class ComputeWordsTests(unittest.TestCase):
         for part in ("Ada", "Testperson", "Placeholder", "Fakename"):
             self.assertNotIn(part, wrapped.card_words(s))
 
-    def test_escalation_and_award_assignees_are_protected_too(self):
+    def test_escalation_and_retained_ticket_assignees_are_protected_too(self):
         robin = fx.user("acc-robin", "Robin Fakename")
         esc = [fx.issue(f"E{n}", "2025-05-05T10:00:00.000+0000", retained=False, assignee=robin,
                         summary="sent to Robin") for n in range(8)]
@@ -245,27 +245,27 @@ class ComputeWordsTests(unittest.TestCase):
 
 
 class SequenceTests(unittest.TestCase):
-    def test_words_sits_between_awards_and_recap(self):
+    def test_words_sits_between_day_of_chaos_and_recap(self):
         order = wrapped.CARD_ORDER
-        self.assertEqual(order[-3:], ["awards", "words", "recap"])
+        self.assertEqual(order[-3:], ["chaos", "words", "recap"])
 
     def test_full_sequence_when_everything_is_available(self):
         s = fx.stats_with_yoy()
         s["words"] = compute(fx.word_issues())["words"]
         self.assertEqual(wrapped.card_sequence(s), [
             "intro", "total", "yoy", "month", "retention", "resolution", "sla", "tag", "squads",
-            "escalation", "reporter", "chaos", "awards", "words", "recap"])
-        self.assertEqual(wrapped.card_count(s), 15)
-        for idx in range(15):
+            "escalation", "reporter", "chaos", "words", "recap"])
+        self.assertEqual(wrapped.card_count(s), 14)
+        for idx in range(14):
             out = wrapped.render_card(idx, s)
-            self.assertIn(f"{idx + 1} / 15", out)
+            self.assertIn(f"{idx + 1} / 14", out)
             self.assertNotIn("\n", out)
 
     def test_without_words_the_count_drops_by_one(self):
         s = fx.stats_with_yoy()
-        self.assertEqual(wrapped.card_count(s), 14)
+        self.assertEqual(wrapped.card_count(s), 13)
         s["words"] = compute(fx.word_issues())["words"]
-        self.assertEqual(wrapped.card_count(s), 15)
+        self.assertEqual(wrapped.card_count(s), 14)
 
 
 class WordCardTests(unittest.TestCase):

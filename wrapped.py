@@ -80,11 +80,6 @@ IGNORED_PEOPLE = ("Infra SVC Salesforce Dispatcher",)
 # than 40% of tickets. Add anything else that is just noise, e.g. WORD_BLOCKLIST = ("fwd", "urgent").
 WORD_BLOCKLIST = ()
 
-# "Fastest resolver" only considers assignees with at least this many resolved
-# retained tickets, so one lucky quick ticket cannot win on a tiny sample.
-MIN_AWARD_TICKETS = 20
-FRIDAY_AFTERNOON_HOUR = 15   # "Friday-afternoon survivor": created on a Friday at/after this hour
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Stats computation (pure)
@@ -128,26 +123,6 @@ def _rank_people(counts, names, total, limit):
     rows = sorted(counts.items(), key=lambda kv: (-kv[1], names[kv[0]].casefold(), names[kv[0]], kv[0]))
     return [{"id": pid, "name": names[pid], "count": c, "share": _pct(c, total)}
             for pid, c in rows[:limit]]
-
-
-def _award_top(values, names, metric_label, higher_is_better=True, min_value=None):
-    """Winner and runner-up of one award: {"id","name","value","label","runner_up"} or None.
-
-    `values` maps account id -> metric. Deterministic ties: metric, then the
-    casefolded name, then the account id.
-    """
-    rows = [(pid, v) for pid, v in values.items() if min_value is None or v >= min_value]
-    if not rows:
-        return None
-    rows.sort(key=lambda kv: (-kv[1] if higher_is_better else kv[1],
-                              names[kv[0]].casefold(), names[kv[0]], kv[0]))
-
-    def entry(pid, v):
-        return {"id": pid, "name": names[pid], "value": v, "label": metric_label(v)}
-
-    win = entry(*rows[0])
-    win["runner_up"] = (lambda e: {"name": e["name"], "label": e["label"]})(entry(*rows[1])) if len(rows) > 1 else None
-    return win
 
 
 def _pct(n, total):
@@ -256,7 +231,7 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     esc_counts, esc_names = {}, {}
     rep_counts, rep_names = {}, {}
     word_df = {}      # word -> number of tickets whose summary contains it
-    aw_names, aw_resolved, aw_hours, aw_friday = {}, {}, {}, {}   # retained tickets, by assignee id
+    n2_names = {}     # assignees of retained tickets, only used to keep their names out of the word cloud
     esc_total = esc_unassigned = esc_ignored = esc_app = 0
     rep_missing = rep_app = rep_ignored = 0
 
@@ -283,20 +258,11 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
         tags[tag] = tags.get(tag, 0) + 1
         day_attrs.setdefault(day, []).append((tag, squad))
 
-        # Awards: N2 = the assignee of RETAINED tickets, credited with the ones resolved in the year.
+        # N2 people (assignees of RETAINED tickets): collected only so their names never show in the cloud.
         if was_retained and get_assignee:
             who = _person(get_assignee(issue))
-            resolved_dt = parse_dt(fields.get("resolutiondate"))
-            if (who and not who["is_app"] and _norm_name(who["name"]) not in ignored
-                    and resolved_dt is not None and resolved_dt.year == year):
-                pid = who["id"]
-                aw_names.setdefault(pid, who["name"])
-                aw_resolved[pid] = aw_resolved.get(pid, 0) + 1
-                h = hours_between(fields.get("created"), fields.get("resolutiondate"))
-                if h is not None and h >= 0:
-                    aw_hours.setdefault(pid, []).append(h)
-                if created.weekday() == 4 and created.hour >= FRIDAY_AFTERNOON_HOUR:
-                    aw_friday[pid] = aw_friday.get(pid, 0) + 1
+            if who and not who["is_app"] and _norm_name(who["name"]) not in ignored:
+                n2_names.setdefault(who["id"], who["name"])
 
         # People cards: who received our escalations / who opened the tickets.
         if not was_retained:
@@ -368,25 +334,9 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     # 24/7 elapsed time: Jan 1 00:00 to the end of the year, or to the end of `today`.
     interval_hours = (period_days * 24 / total) if (total and period_days) else None
 
-    medians = {pid: statistics.median(hs) for pid, hs in aw_hours.items()
-               if len(hs) >= MIN_AWARD_TICKETS}
-    awards = {
-        "available": get_assignee is not None,
-        "min_tickets": MIN_AWARD_TICKETS,
-        "most_resolved": _award_top(aw_resolved, aw_names, lambda v: _plural(v, "ticket", "tickets"),
-                                    min_value=1),
-        "fastest": _award_top(medians, aw_names, lambda v: f"{fmt_hours(v)} median",
-                              higher_is_better=False),
-        "friday": _award_top(aw_friday, aw_names, lambda v: _plural(v, "ticket", "tickets"),
-                             min_value=1),
-    }
-    if awards["fastest"]:
-        awards["fastest"]["n"] = len(aw_hours[awards["fastest"]["id"]])
-    awards["has_winner"] = any(awards[k] for k in ("most_resolved", "fastest", "friday"))
-
     # People's own names never appear in the cloud (customers and noise: WORD_BLOCKLIST).
     people = wrapped_words.name_words(list(rep_names.values()) + list(esc_names.values())
-                                      + list(aw_names.values()))
+                                      + list(n2_names.values()))
     top_words = wrapped_words.select_words(word_df, total, tuple(WORD_BLOCKLIST) + tuple(people))
     words = {
         "available": len(top_words) >= wrapped_words.MIN_WORDS_TO_SHOW,
@@ -411,7 +361,6 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
         "period_end": min(today, date(year, 12, 31)).isoformat(),
         "ticket_interval": {"hours": interval_hours, "label": fmt_interval(interval_hours)},
         "day_of_chaos": chaos,
-        "awards": awards,
         "words": words,
         "monthly": monthly,
         "busiest_month": busiest_month,
@@ -617,7 +566,6 @@ _THEMES = {
     "escalation": (("green_dark", "medium"),          "bg",   "light"),
     "reporter":   (("magenta", "dark"),               "bg",   "lime"),
     "chaos":      (("light", "main"),                 "dark", "magenta"),
-    "awards":     (("bg", "magenta_lt", "light"),     "dark", "magenta"),
     "words":      (("medium", "dark"),                "bg",   "lime"),
     "recap":      (("dark", "medium", "magenta"),     "bg",   "lime"),
 }
@@ -966,44 +914,6 @@ def card_chaos(stats, palette=None):
     return _shell(stats, "chaos", "Day of Chaos", inner, p, extra_style="--wr-tile:rgba(27,19,64,.09)")
 
 
-def card_awards(stats, palette=None):
-    p = _pal(palette)
-    aw = stats.get("awards") or {}
-    minimum = aw.get("min_tickets", MIN_AWARD_TICKETS)
-    specs = [
-        ("most_resolved", "Most tickets resolved", "No winner yet", "Nothing resolved and credited yet"),
-        ("fastest", "Fastest resolver", "Not enough data", f"Needs {minimum}+ resolved tickets"),
-        ("friday", "Friday-afternoon survivor", "No winner yet", "No Friday-afternoon ticket resolved"),
-    ]
-    tiles = []
-    for key, title, empty_name, empty_hint in specs:
-        w = aw.get(key)
-        if w:
-            metric = w["label"] + (f' · {_plural(w["n"], "ticket", "tickets")}' if w.get("n") else "")
-            ru = w.get("runner_up")
-            runner = (f'<div class="wr-award-ru">Runner-up: {_esc(ru["name"])} ({_esc(ru["label"])})</div>'
-                      if ru else "")
-            body = (f'<div class="wr-award-name">{_esc(w["name"])}</div>'
-                    f'<div class="wr-award-metric">{_esc(metric)}</div>{runner}')
-            cls = "wr-award"
-        else:
-            body = (f'<div class="wr-award-name">{_esc(empty_name)}</div>'
-                    f'<div class="wr-award-metric">{_esc(empty_hint)}</div>')
-            cls = "wr-award wr-award-empty"
-        tiles.append(f'<div class="{cls}"><div class="wr-trophy">\U0001F3C6</div>'
-                     f'<div class="wr-award-title">{_esc(title)}</div>{body}</div>')
-    note = (f'Credited to the assignee of tickets N2 retained that were created and resolved in {stats["year"]}. '
-            f'Fastest: lowest median time to resolve, {minimum}+ tickets. '
-            f'Friday-afternoon survivor: most resolved tickets created on a Friday at or after '
-            f'{FRIDAY_AFTERNOON_HOUR}:00.')
-    inner = (
-        '<div class="wr-title wr-title-lg">The people who kept N2 moving \U0001F389</div>'
-        f'<div class="wr-awards">{"".join(tiles)}</div>'
-        f'<div class="wr-foot">{_esc(note)}</div>'
-    )
-    return _shell(stats, "awards", "The N2 awards", inner, p, extra_style="--wr-tile:rgba(27,19,64,.09)")
-
-
 _WORD_COLORS = ("lime", "light", "bg", "main", "magenta_lt")   # all readable on the dark card
 WORD_BUCKETS = 6
 # Layout guards so the cloud always fits in present mode (measured at 1024x768 and 1280x720
@@ -1107,12 +1017,12 @@ def card_empty(stats, palette=None):
 # The story is a sequence of card ids; a card whose data is missing is skipped,
 # so the number of cards varies (see card_sequence).
 CARD_ORDER = ["intro", "total", "yoy", "month", "retention", "resolution", "sla",
-              "tag", "squads", "escalation", "reporter", "chaos", "awards", "words", "recap"]
+              "tag", "squads", "escalation", "reporter", "chaos", "words", "recap"]
 CARD_BUILDERS = {
     "intro": card_intro, "total": card_total, "yoy": card_yoy, "month": card_busiest_month,
     "retention": card_retention, "resolution": card_resolution, "sla": card_sla,
     "tag": card_tag, "squads": card_squads, "escalation": card_escalation_target,
-    "reporter": card_top_reporter, "chaos": card_chaos, "awards": card_awards,
+    "reporter": card_top_reporter, "chaos": card_chaos,
     "words": card_words, "recap": card_recap,
 }
 assert set(CARD_ORDER) == set(CARD_BUILDERS) == set(_THEMES)
@@ -1123,8 +1033,6 @@ def _card_available(card_id, stats):
         return bool((stats.get("yoy") or {}).get("usable"))
     if card_id == "words":
         return bool((stats.get("words") or {}).get("available"))
-    if card_id == "awards":
-        return bool((stats.get("awards") or {}).get("has_winner"))
     return True
 
 
@@ -1205,15 +1113,6 @@ def story_css():
   .wr-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
   .wr-grid-2 { grid-template-columns: repeat(2, 1fr); }
   .wr-grid-3 { grid-template-columns: repeat(3, 1fr); }
-  .wr-awards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-  .wr-award { background: var(--wr-tile, rgba(255,255,255,.12)); border-radius: 16px; padding: 14px 14px 12px; min-width: 0; animation: wr-rise .5s ease-out .5s both; }
-  .wr-award:nth-child(2) { animation-delay: .65s; } .wr-award:nth-child(3) { animation-delay: .8s; }
-  .wr-trophy { font-size: 30px; line-height: 1; }
-  .wr-award-title { font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; opacity: .75; margin: 6px 0 4px; }
-  .wr-award-name { font-size: 20px; font-weight: 900; line-height: 1.1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
-  .wr-award-metric { font-size: 14px; font-weight: 700; margin-top: 4px; color: var(--wr-accent); }
-  .wr-award-ru { font-size: 12px; opacity: .72; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .wr-award-empty { opacity: .7; }
   .wr-cloud { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; align-content: center; gap: 6px 18px; text-align: center; }
   .wr-w { font-weight: 800; line-height: 1.1; max-width: 100%; overflow-wrap: anywhere; animation: wr-pop .6s cubic-bezier(.2,1.4,.4,1) .3s both; }
   .wr-w0 { font-size: 15px; font-weight: 700; opacity: .85; } .wr-w1 { font-size: 19px; } .wr-w2 { font-size: 24px; }
@@ -1410,14 +1309,6 @@ def present_css():
   .wr-card .wr-w0 { font-size: clamp(14px, min(1.5vw, 2.6vh), 30px); } .wr-card .wr-w1 { font-size: clamp(17px, min(1.9vw, 3.3vh), 38px); }
   .wr-card .wr-w2 { font-size: clamp(20px, min(2.4vw, 4.2vh), 48px); } .wr-card .wr-w3 { font-size: clamp(24px, min(3vw, 5.2vh), 62px); }
   .wr-card .wr-w4 { font-size: clamp(28px, min(3.8vw, 6.6vh), 80px); } .wr-card .wr-w5 { font-size: clamp(34px, min(4.8vw, 8.4vh), 104px); }
-  .wr-card .wr-awards { gap: clamp(10px, 1.4vw, 24px); }
-  .wr-card .wr-award { padding: clamp(10px, 1.8vh, 24px) clamp(12px, 1.3vw, 24px); border-radius: clamp(14px, 2vh, 24px); }
-  .wr-card .wr-trophy { font-size: clamp(30px, min(4vw, 6.5vh), 72px); }
-  .wr-card .wr-award-title { font-size: clamp(11px, min(1.2vw, 1.9vh), 20px); margin: clamp(4px, .8vh, 10px) 0; }
-  .wr-card .wr-award-name { font-size: clamp(20px, min(2.8vw, 4.6vh), 54px); }
-  .wr-card .wr-award-metric { font-size: clamp(14px, min(1.6vw, 2.6vh), 30px); }
-  .wr-card .wr-award-ru { font-size: clamp(11px, min(1.2vw, 1.9vh), 20px); }
-  .wr-card .wr-trophy, .wr-card .wr-award-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .wr-card .wr-tile { padding: clamp(8px, 1.6vh, 18px) clamp(10px, 1.2vw, 18px); }
   .wr-card .wr-tile b { font-size: clamp(22px, min(3vw, 5vh), 56px); line-height: 1.1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .wr-card .wr-tile span { font-size: clamp(10px, min(1.1vw, 1.8vh), 18px); }

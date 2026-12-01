@@ -143,7 +143,7 @@ class AppWrappedTests(unittest.TestCase):
             self.assertFalse(at.exception, at.exception)
             self.assertEqual(at.session_state["wrapped_idx"], step)
         self.assertTrue(at.button(key="wrapped_next").disabled)
-        self.assertEqual(n, 13)       # the fake answers the prior year too, so the YoY card is in; no awards (nobody assigned)
+        self.assertEqual(n, 13)       # the fake answers the prior year too, so the YoY card is in
 
     def test_real_jira_accessors_drive_the_people_cards(self):
         """Fake Jira response -> app.get_assignee/get_reporter (the REAL code) -> cards 9/10."""
@@ -253,39 +253,6 @@ class AppWrappedTests(unittest.TestCase):
         at = self._open_story()
         self.assertEqual(len(at.error), 0)
         self.assertIsNone(at.session_state["wrapped_stats"]["yoy"])
-
-    def test_real_jira_accessors_drive_the_awards_card(self):
-        """Fake Jira response -> app.get_assignee and app.is_retained (the REAL code) -> awards card."""
-        year = datetime.today().year
-        u = fx.user
-        ada, bo = u("acc-ada", "Ada Testperson"), u("acc-bo", "Bo Placeholder")
-        bot = u("acc-bot", "Fake Automation Bot", app=True)
-        rows = [(ada, True), (ada, True), (bo, True), (bot, True), (bo, False)]   # (assignee, retained)
-        issues = [fx.issue(f"A{n}", f"{year}-01-0{n + 2}T10:00:00.000+0000",
-                           f"{year}-01-0{n + 2}T12:00:00.000+0000", done=True, retained=r,
-                           squad="Fake-Squad", assignee=a) for n, (a, r) in enumerate(rows)]
-        self._post(issues=issues, prior=[])
-        at = self._open_story()
-        stats = at.session_state["wrapped_stats"]
-        self.assertIn("awards", wrapped.card_sequence(stats))
-        idx = wrapped.card_sequence(stats).index("awards")
-        while at.session_state["wrapped_idx"] < idx:
-            at.button(key="wrapped_next").click().run()
-        card = next(m.value for m in at.markdown if 'class="wr-card"' in m.value)
-        self.assertIn("The N2 awards", card)
-        self.assertIn("Ada Testperson", card)                      # 2 retained resolved
-        self.assertIn("Runner-up: Bo Placeholder (1 ticket)", card)   # escalated + app ones not counted
-        self.assertNotIn("Fake Automation Bot", card)
-
-    @unittest.skipIf(datetime.today().date() >= date(datetime.today().year, 12, 31), "year is complete")
-    def test_prior_year_resolutions_after_the_same_day_are_ignored_in_a_year_in_progress(self):
-        y = datetime.today().year
-        prior = [fx.issue("L1", f"{y - 1}-01-05T10:00:00.000+0000", f"{y - 1}-01-06T10:00:00.000+0000", squad="S"),
-                 fx.issue("L2", f"{y - 1}-01-06T10:00:00.000+0000", f"{y - 1}-12-31T10:00:00.000+0000", squad="S")]
-        self._post(prior=prior)
-        at = self._open_story()
-        r = at.session_state["wrapped_stats"]["yoy"]["resolution"]
-        self.assertEqual(r["prev_hours"], 24)                        # L2 was resolved after today's date last year
 
     def test_default_date_range_is_last_90_days_on_first_load(self):
         self._post()

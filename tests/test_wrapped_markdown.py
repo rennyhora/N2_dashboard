@@ -70,26 +70,12 @@ def _evil_yoy_stats():
     return stats
 
 
-def _awards_stats():
-    """All three award tiles filled, with long, hostile and multi-line winner/runner-up names."""
-    long = fx.user("acc-long", "Extraordinarily Long Fake Display Name " * 3)
-    evil = fx.user("acc-evil", "<script>alert(1)</script> *bold* _it_")
-    messy = fx.user("acc-messy", "Casey\n\nMadeup\n  Person")
-    issues = []
-    for n, who in enumerate([long] * 22 + [evil] * 21 + [messy] * 3):
-        issues.append(fx.issue(f"W{n}", "2025-03-14T16:00:00.000-0300", "2025-03-14T18:00:00.000-0300",
-                               done=True, retained=True, squad="Sq", assignee=who))
-    stats = wrapped.compute_wrapped(issues, fx.YEAR, fx.ACC, today=fx.TODAY)
-    assert all(stats["awards"][k] for k in ("most_resolved", "fastest", "friday"))
-    return stats
-
-
 def _everything_stats():
-    """Every optional card on: YoY, awards and the word cloud (15 cards)."""
-    stats = _awards_stats()
+    """Every optional card on: YoY and the word cloud (14 cards)."""
+    stats = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)
     stats["yoy"] = fx.stats_with_yoy()["yoy"]
     stats["words"] = wrapped.compute_wrapped(fx.word_issues(), fx.YEAR, fx.ACC, today=fx.TODAY)["words"]
-    assert wrapped.card_count(stats) == 15
+    assert wrapped.card_count(stats) == 14
     return stats
 
 
@@ -166,7 +152,7 @@ class CommonMarkParsingTests(unittest.TestCase):
         for label, stats in (("sample", _stats()), ("empty", _stats(empty=True)),
                              ("people", _people_stats()), ("evil", _evil_stats()),
                              ("yoy", fx.stats_with_yoy()), ("evil-yoy", _evil_yoy_stats()),
-                             ("awards", _awards_stats()), ("words", _everything_stats())):
+                             ("words", _everything_stats())):
             for idx in range(wrapped.card_count(stats)):
                 assert_parses_as_raw_html(self, self.md, wrapped.render_card(idx, stats))
             assert_parses_as_raw_html(self, self.md, wrapped.card_empty(stats))
