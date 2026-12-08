@@ -154,7 +154,39 @@ The two people cards are defined as follows:
   say how many automation tickets were excluded.
 
 - **Open it:** in the sidebar, pick a year (the current year or one of the two
-  before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
+  before it) under **Year Wrapped**, pick a **Scope**, and click **🎁 Open Wrapped**.
+- **Scope:** **All teams** (the default) covers every squad. **Salesforce** keeps only the
+  tickets whose squad is one of `DOTS-Salesforce SMB`, `DOTS-Salesforce Corporate`,
+  `DOTS-Salesforce Platform` or `DOTS-Salesforce Resellers` (the list is
+  `SALESFORCE_SQUADS` in `wrapped.py`). The choice applies when you click Open, applies to
+  every card including last year's comparison, and the intro shows it. Squad names are
+  matched exactly (ignoring case and extra spaces), so a squad that is renamed in Jira
+  drops out of the numbers; when that happens (a Salesforce squad with no tickets, or a
+  squad that has "Salesforce" in its name but is not in the list) the story opens with a
+  warning that names it. Everything else (the Salesforce Dispatcher exclusion, the word
+  cloud filters, the definitions above) works the same on the narrowed tickets.
+- **Export:** under the controls, **📥 Export PowerPoint** downloads the story as
+  `N2_Wrapped_<year>.pptx` (`N2_Wrapped_<year>_<scope>.pptx` for a scoped story, e.g.
+  `N2_Wrapped_2025_salesforce.pptx`): one 16:9 slide per card, in the order you see them, with
+  the same numbers and wording (it is built from the same stats as the cards), a
+  few lines of **speaker notes** per slide, and everything drawn as native, editable
+  shapes and text in Wellhub colours and Inter (no chart objects or gradients, which Google Slides
+  would flatten into pictures). It is built the first time the story shows the button
+  and cached for that story (Next/Back do not rebuild it; opening the story again does). The button is not shown in present mode or for a year with no tickets; if the
+  export fails the story keeps working and a small note says the export is unavailable.
+  - *Google Slides:* upload the file to Drive, then **Open with Google Slides** (or in Slides:
+    **File > Import slides**).
+  - *It reflects the chosen year and Scope.* Names (escalation partners, reporters, squads, tags,
+    words) appear exactly as on screen, so review the deck before you share it outside the team.
+  - *What was verified:* the structure only, by automated tests (`tests/test_wrapped_pptx.py`,
+    plus the download wiring in `tests/test_app_wrapped.py`): slide count and order, 16:9,
+    every shape inside the slide, text sizes (14 pt or more; a footnote shrinks to 12 pt only if it is long), an estimate that
+    text fits its box (also with 40-character names), every line of each HTML card present on its slide,
+    and the file re-opening with python-pptx. *Not verified:* how the slides look in PowerPoint,
+    Keynote or Google Slides (none was available to render them), and that the Inter font and the
+    emoji display as expected there; the word-cloud layout and long-name shrinking use estimated
+    text widths, so check a deck with long names before presenting it. A long name is shrunk first
+    and cut with "..." only as a last resort, so the slide can show less than the card.
 - **Navigate:** **Next →** / **← Back** buttons (keyboard keys also work, see below), and **✕ Close** to return to the dashboard.
 - **Present mode:** click **🖥️ Present** under the card to hide the sidebar and
   Streamlit chrome and scale the card to fill the screen, up to ~1560px wide (for a projector). Leave
@@ -181,9 +213,10 @@ The two people cards are defined as follows:
   words).
 - **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
   current year, so wording is "so far"), independent of the sidebar date range
-  and filters, plus the same dates one year earlier for the comparison card. It always covers all squads and teams.
+  and filters, plus the same dates one year earlier for the comparison card. It always starts from all squads and teams; the Scope then narrows them.
 - **Code:** `wrapped.py` holds the stats computation and card rendering (no
-  dependency on `app.py`); `app.py` only wires the sidebar entry and story mode.
+  dependency on `app.py`); `wrapped_pptx.py` builds the PowerPoint export from the same stats
+  (python-pptx only, no Streamlit); `app.py` only wires the sidebar entry and story mode.
 
 ---
 
@@ -194,8 +227,9 @@ python -m unittest discover -s tests -v
 ```
 
 Uses the standard library only. The Streamlit smoke tests in
-`tests/test_wrapped_ui.py` are skipped automatically if Streamlit's `AppTest`
-isn't available.
+`tests/test_wrapped_ui.py` (and the app wiring tests in `tests/test_app_wrapped.py`) are
+skipped automatically if Streamlit's `AppTest` isn't available. `tests/test_wrapped_pptx.py` covers the
+PowerPoint export (it needs python-pptx, already a dependency).
 
 ---
 
@@ -215,6 +249,7 @@ cx-n2-dashboard/
 ├── report.py           # Monthly .pptx report builder (no Streamlit dependency)
 ├── wrapped.py          # Year Wrapped: stats computation + story cards
 ├── wrapped_words.py    # Year Wrapped: summary tokenizer + word filters (no Streamlit dependency)
+├── wrapped_pptx.py     # Year Wrapped: PowerPoint export, one slide per card (no Streamlit dependency)
 ├── jira_users.py       # Jira user object -> person (used by app.py and the tests)
 ├── tests/              # unittest suite (python -m unittest discover -s tests)
 ├── requirements.txt    # Python dependencies

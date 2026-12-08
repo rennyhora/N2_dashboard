@@ -8,14 +8,17 @@ never reads a repo .env. Skipped when streamlit's AppTest is unavailable.
 import os
 import unittest
 from datetime import date, datetime
+from io import BytesIO
 from unittest import mock
 
 import wrapped_fixtures as fx
 import wrapped
+import wrapped_pptx
 
 try:
     import requests
     import streamlit as st
+    from pptx import Presentation
     from streamlit.testing.v1 import AppTest
 except Exception:  # streamlit / requests missing or too old
     AppTest = None
@@ -280,6 +283,223 @@ class AppWrappedTests(unittest.TestCase):
         # the comparison year (this_year - 2) is the same dates, a year earlier
         self.assertTrue(any(f'created >= "{this_year - 2}-01-01"' in q
                             and f'created <= "{this_year - 2}-12-31 23:59"' in q for q in self.jql))
+
+    SF_SQUADS = ("DOTS-Salesforce SMB", "DOTS-Salesforce Corporate",
+                 "DOTS-Salesforce Platform", "DOTS-Salesforce Resellers")
+
+    def _scoped_story(self, scope, issues, prior=None):
+        """Open this year's story with the given scope (the stub answers last year's query with `prior`)."""
+        self._post(issues=issues, prior=prior)
+        at = self._app().run()
+        at.radio(key="wrapped_scope_sel").set_value(scope)
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def _issues(self, year, squads, prefix="T"):
+        """One ticket per squad name, created in `year`."""
+        return [fx.issue(f"{prefix}{n}", f"{year}-03-{n + 1:02d}T09:00:00.000+0000", squad=s)
+                for n, s in enumerate(squads)]
+
+    def _sf_and_other_issues(self):
+        return self._issues(datetime.today().year, self.SF_SQUADS + ("DOTS-Alpha", "Growth-Beta"))
+
+    def test_scope_selector_defaults_to_all_teams(self):
+        self._post()
+        at = self._app().run()
+        self.assertEqual(at.radio(key="wrapped_scope_sel").value, "All teams")
+        self.assertEqual(list(at.radio(key="wrapped_scope_sel").options), ["All teams", "Salesforce"])
+
+    def test_all_teams_scope_counts_every_squad(self):
+        at = self._scoped_story("All teams", self._sf_and_other_issues())
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(stats["total"], 6)
+        self.assertIsNone(stats["scope"])
+
+    def test_salesforce_scope_counts_only_the_four_squads(self):
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues())
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual(stats["scope"], "Salesforce")
+        self.assertEqual(sorted(s["name"] for s in stats["squads"]), sorted(self.SF_SQUADS))
+        self.assertEqual(len(at.toast), 0)          # all four squads found, nothing to warn about
+
+    def test_prior_year_comparison_uses_the_same_scope(self):
+        year = datetime.today().year
+        prior = (self._issues(year - 1, self.SF_SQUADS[:2], prefix="P")      # 2 Salesforce tickets last year
+                 + self._issues(year - 1, ("DOTS-Alpha",) * 6, prefix="Q"))  # 6 from elsewhere
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues(), prior=prior)
+        yoy = at.session_state["wrapped_stats"]["yoy"]
+        self.assertEqual((yoy["volume"]["cur"], yoy["volume"]["prev"]), (4, 2))   # not 4 vs 8
+        at.button(key="wrapped_close").click().run()
+        at.radio(key="wrapped_scope_sel").set_value("All teams")
+        at.button(key="wrapped_open_btn").click().run()
+        yoy = at.session_state["wrapped_stats"]["yoy"]
+        self.assertEqual((yoy["volume"]["cur"], yoy["volume"]["prev"]), (6, 8))
+
+    def test_scope_choice_applies_on_next_open_not_mid_story(self):
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues())
+        at.radio(key="wrapped_scope_sel").set_value("All teams")
+        at.run()
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 4)     # story unchanged
+        at.button(key="wrapped_close").click().run()
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 6)
+
+    def test_missing_salesforce_squad_and_renamed_squad_are_flagged(self):
+        issues = self._issues(datetime.today().year, ("DOTS-Salesforce SMB", "DOTS-Salesforce Reseller"))
+        at = self._scoped_story("Salesforce", issues)
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 1)
+        toasts = " ".join(t.value for t in at.toast)
+        self.assertIn("DOTS-Salesforce Corporate", toasts)       # no tickets for it
+        self.assertIn("DOTS-Salesforce Reseller", toasts)        # left out, looks renamed
+
+    def test_salesforce_scope_with_no_matching_tickets_shows_the_empty_card(self):
+        at = self._scoped_story("Salesforce", self._issues(datetime.today().year, ("DOTS-Alpha",)))
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 0)
+        self.assertTrue(any("No Salesforce tickets were created" in m.value for m in at.markdown))
+
+    # ── PowerPoint export ────────────────────────────────────────────────────
+    EXPORT_LABEL = "📥 Export PowerPoint"
+
+    def _spy_export(self, builder=None):
+        """Record the deck builds and the download_button calls (the real widget still renders).
+        `builder`, when given, replaces the real deck builder (e.g. to make it fail)."""
+        builds, downloads = [], []
+        real_build, real_download = wrapped_pptx.build_wrapped_pptx, st.download_button
+
+        def spy_build(stats, palette=None):
+            builds.append(stats["year"])
+            return (builder or real_build)(stats, palette)
+
+        def spy_download(*args, **kwargs):
+            if kwargs.get("key") == "wrapped_export":
+                downloads.append((args, kwargs))
+            return real_download(*args, **kwargs)
+
+        for target, name, fake in ((wrapped_pptx, "build_wrapped_pptx", spy_build),
+                                   (st, "download_button", spy_download)):
+            p = mock.patch.object(target, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        return builds, downloads
+
+    def _export_buttons(self, at):
+        return [e for e in at.get("download_button")]
+
+    def test_export_button_is_offered_in_the_story_and_serves_a_real_deck(self):
+        self._post()
+        builds, downloads = self._spy_export()
+        at = self._open_story()
+        buttons = self._export_buttons(at)
+        self.assertEqual([b.proto.label for b in buttons], [self.EXPORT_LABEL])
+        _, kw = downloads[-1]
+        year = datetime.today().year
+        self.assertEqual(kw["file_name"], f"N2_Wrapped_{year}.pptx")
+        self.assertEqual(kw["mime"], "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        deck = Presentation(BytesIO(kw["data"]))                       # the served bytes open as a .pptx
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(len(deck.slides), wrapped.card_count(stats))
+        self.assertIn(f"{year}", deck.core_properties.title)
+        self.assertTrue(any("Open it in Google Slides: upload to Drive, then Open with Google Slides"
+                            in c.value for c in at.caption), [c.value for c in at.caption])
+        # the navigation row is unchanged: the download button is not one of its st.button()s
+        self.assertEqual([b.key for b in at.button if b.key.startswith("wrapped_")],
+                         ["wrapped_back", "wrapped_present_btn", "wrapped_close", "wrapped_next",
+                          "wrapped_open_btn"])
+        self.assertEqual(len(builds), 1)
+
+    def test_export_file_name_and_cover_carry_the_scope(self):
+        issues = self._issues(datetime.today().year, self.SF_SQUADS)
+        at = self._scoped_story("Salesforce", issues)       # (no spy: the real builder runs)
+        self.assertEqual(len(self._export_buttons(at)), 1)
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(wrapped.pptx_file_name(stats), f"N2_Wrapped_{datetime.today().year}_salesforce.pptx")
+
+    def test_export_button_is_hidden_in_present_mode_and_comes_back(self):
+        self._post()
+        builds, _ = self._spy_export()
+        at = self._open_story()
+        self.assertEqual(len(self._export_buttons(at)), 1)
+        at.button(key="wrapped_present_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+        self.assertEqual(self._export_buttons(at), [])
+        self.assertFalse(any("Open it in Google Slides" in c.value for c in at.caption))
+        at.button(key="wrapped_exit_present").click().run()
+        self.assertEqual(len(self._export_buttons(at)), 1)
+        self.assertEqual(len(builds), 1)                      # present mode never rebuilt the deck
+
+    def test_export_button_is_not_on_the_empty_card(self):
+        builds, _ = self._spy_export()
+        at = self._scoped_story("Salesforce", self._issues(datetime.today().year, ("DOTS-Alpha",)))
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 0)
+        self.assertEqual(self._export_buttons(at), [])
+        self.assertEqual(builds, [])                          # not even built
+
+    def test_failing_builder_leaves_the_story_working_with_a_note_and_no_button(self):
+        self._post()
+
+        def boom(stats, palette=None):
+            raise RuntimeError("secret ticket text: Ada Testperson")
+
+        builds, _ = self._spy_export(builder=boom)
+        at = self._open_story()
+        self.assertFalse(at.exception, at.exception)
+        self.assertEqual(self._export_buttons(at), [])
+        self.assertTrue(any(c.value == "PowerPoint export is unavailable right now." for c in at.caption))
+        shown = " ".join(e.value for e in list(at.caption) + list(at.markdown) + list(at.error)
+                         + list(at.warning))
+        self.assertNotIn("secret ticket text", shown)
+        self.assertNotIn("Traceback", shown)
+        n = wrapped.card_count(at.session_state["wrapped_stats"])
+        for step in range(1, n):                               # the story still walks all the way
+            at.button(key="wrapped_next").click().run()
+            self.assertFalse(at.exception, at.exception)
+            self.assertEqual(at.session_state["wrapped_idx"], step)
+        self.assertEqual(len(builds), 1)                       # the failure is cached, not retried on every click
+        self.assertEqual(self._export_buttons(at), [])
+
+    def test_deck_is_built_once_across_next_clicks_and_rebuilt_on_reopen(self):
+        self._post()
+        builds, downloads = self._spy_export()
+        at = self._open_story()
+        n = wrapped.card_count(at.session_state["wrapped_stats"])
+        for _ in range(n - 1):
+            at.button(key="wrapped_next").click().run()
+            self.assertFalse(at.exception, at.exception)
+            self.assertEqual(len(self._export_buttons(at)), 1)
+        at.button(key="wrapped_back").click().run()
+        self.assertEqual(len(builds), 1)                       # Next/Back reruns reuse the cached bytes
+        first = downloads[-1][1]["data"]
+        self.assertIs(downloads[0][1]["data"], first)
+        year = datetime.today().year
+        self.assertEqual(at.session_state["wrapped_pptx"]["key"], (year, None, n))
+
+        at.button(key="wrapped_close").click().run()
+        at.button(key="wrapped_open_btn").click().run()        # opened again: built again
+        self.assertEqual(len(builds), 2)
+        self.assertEqual(len(self._export_buttons(at)), 1)
+
+    def test_opening_the_story_drops_a_stale_cached_deck(self):
+        self._post()
+        at = self._app().run()
+        year = datetime.today().year
+        # an entry that would be accepted as current if open_wrapped did not pop it
+        at.session_state["wrapped_pptx"] = {"key": (year, None, 12), "data": b"stale"}
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+        data = at.session_state["wrapped_pptx"]["data"]
+        self.assertNotEqual(data, b"stale")
+        self.assertEqual(len(Presentation(BytesIO(data)).slides),
+                         wrapped.card_count(at.session_state["wrapped_stats"]))
+
+    def test_cache_is_keyed_by_year_scope_and_card_count(self):
+        self._post()
+        builds, _ = self._spy_export()
+        at = self._open_story()
+        key = at.session_state["wrapped_pptx"]["key"]
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(key, (stats["year"], stats["scope"], wrapped.card_count(stats)))
 
     def test_fetch_error_shows_error_and_close_button(self):
         self._post(error=requests.HTTPError("boom"))

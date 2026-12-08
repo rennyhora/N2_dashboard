@@ -486,9 +486,11 @@ WRAPPED_PALETTE = {
 def open_wrapped():
     st.session_state.wrapped_open  = True
     st.session_state.wrapped_year  = st.session_state.wrapped_year_sel
+    st.session_state.wrapped_scope = st.session_state.wrapped_scope_sel
     st.session_state.wrapped_idx   = 0
     st.session_state.wrapped_present = False      # every new story starts non-present
     st.session_state.pop("wrapped_stats", None)   # re-fetch / recompute on every open
+    st.session_state.pop("wrapped_pptx", None)    # the PowerPoint export is rebuilt for the new story
 
 def close_wrapped():
     st.session_state.wrapped_open = False
@@ -508,6 +510,8 @@ with st.sidebar:
     st.markdown(f'<div style="font-size:11px;font-weight:700;color:{C_PURPLE_MID};text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">Year Wrapped</div>', unsafe_allow_html=True)
     st.selectbox("Year", [this_year, this_year - 1, this_year - 2],
                  key="wrapped_year_sel", label_visibility="collapsed")
+    st.radio("Scope", wrapped.SCOPES, key="wrapped_scope_sel", horizontal=True,
+             help="Salesforce = the DOTS-Salesforce SMB, Corporate, Platform and Resellers squads.")
     st.button("🎁  Open Wrapped", key="wrapped_open_btn", on_click=open_wrapped, use_container_width=True)
     st.divider()
 
@@ -531,15 +535,19 @@ def keep_dashboard_state():
 if st.session_state.get("wrapped_open"):
     keep_dashboard_state()
     w_year  = st.session_state.get("wrapped_year", this_year)
+    w_scope = st.session_state.get("wrapped_scope", wrapped.SCOPE_ALL)
+    w_label = None if w_scope == wrapped.SCOPE_ALL else w_scope     # what the cards print
     w_stats = st.session_state.get("wrapped_stats")
-    if w_stats is None or w_stats["year"] != w_year:
+    if w_stats is None or w_stats["year"] != w_year or w_stats.get("scope") != w_label:
         w_today = datetime.today().date()
         w_to    = min(datetime(w_year, 12, 31).date(), w_today)
         w_error = None
         with st.spinner(f"Loading your {w_year} and {w_year - 1} (for the comparison) from Jira…"):
             try:
                 w_issues = fetch_all_issues(f"{w_year}-01-01", str(w_to), email, token, JIRA_FIELDS)
-                w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today)
+                w_report = wrapped.scope_report(w_issues, w_scope, get_squad)
+                w_issues = wrapped.filter_by_scope(w_issues, w_scope, get_squad)
+                w_stats  = wrapped.compute_wrapped(w_issues, w_year, WRAPPED_ACC, today=w_today, scope=w_label)
             except requests.HTTPError as e:
                 w_error = f"Jira API error while loading Wrapped data: {e}"
             except Exception as e:
@@ -550,11 +558,12 @@ if st.session_state.get("wrapped_open"):
                 try:
                     p_from, p_to, p_today = wrapped.prior_year_window(w_year, w_today)
                     p_issues = fetch_all_issues(str(p_from), str(p_to), email, token, JIRA_FIELDS)
+                    p_issues = wrapped.filter_by_scope(p_issues, w_scope, get_squad)
                     # Like for like: the current median only holds tickets resolved so far, so
                     # last year's resolutions count only up to the same month/day (a year in progress).
                     p_stats  = wrapped.compute_wrapped(
                         p_issues, w_year - 1, WRAPPED_ACC, today=p_today,
-                        resolved_until=wrapped.prior_resolution_cutoff(w_year, w_today))
+                        resolved_until=wrapped.prior_resolution_cutoff(w_year, w_today), scope=w_label)
                     w_stats["yoy"] = wrapped.compute_yoy(w_stats, p_stats)
                 except Exception:
                     w_stats["yoy"] = None
@@ -564,6 +573,14 @@ if st.session_state.get("wrapped_open"):
             st.button("✕ Close", key="wrapped_err_close", on_click=close_wrapped)
             st.stop()
         st.session_state.wrapped_stats = w_stats
+        # A squad that was renamed in Jira would silently shrink the numbers, so say so.
+        if w_report and (w_report["missing"] or w_report["near_misses"]):
+            note = []
+            if w_report["missing"]:
+                note.append("no tickets for " + ", ".join(w_report["missing"]))
+            if w_report["near_misses"]:
+                note.append("left out (not in the Salesforce list): " + ", ".join(w_report["near_misses"]))
+            st.toast("Salesforce scope check: " + "; ".join(note) + ".", icon="⚠️")
     wrapped.render_story(w_stats, palette=WRAPPED_PALETTE, on_close=close_wrapped)
     st.stop()
 

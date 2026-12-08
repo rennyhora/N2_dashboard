@@ -1126,3 +1126,109 @@ class PresentationAssetsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def sf_issue(key, squad, created="2025-03-03T09:00:00.000-0300", **kw):
+    return fx.issue(key, created, squad=squad, **kw)
+
+
+class ScopeTests(unittest.TestCase):
+    """The Salesforce scope narrows Wrapped to four squads and nothing else."""
+
+    SF = wrapped.SALESFORCE_SQUADS
+
+    def _mixed(self):
+        return [
+            sf_issue("S1", "DOTS-Salesforce SMB"),
+            sf_issue("S2", "DOTS-Salesforce Corporate"),
+            sf_issue("S3", "DOTS-Salesforce Platform"),
+            sf_issue("S4", "DOTS-Salesforce Resellers"),
+            sf_issue("S5", "DOTS-Salesforce SMB"),
+            sf_issue("O1", "DOTS-Alpha"),
+            sf_issue("O2", "Growth-Beta"),
+            fx.issue("N1", "2025-03-03T09:00:00.000-0300"),   # no squad -> "Unknown"
+        ]
+
+    def test_the_four_salesforce_squads(self):
+        self.assertEqual(self.SF, ("DOTS-Salesforce SMB", "DOTS-Salesforce Corporate",
+                                   "DOTS-Salesforce Platform", "DOTS-Salesforce Resellers"))
+        self.assertEqual(wrapped.SCOPES, ("All teams", "Salesforce"))
+
+    def test_all_teams_keeps_everything(self):
+        issues = self._mixed()
+        self.assertEqual(wrapped.filter_by_scope(issues, wrapped.SCOPE_ALL, fx.ACC["get_squad"]), issues)
+
+    def test_salesforce_keeps_only_its_four_squads(self):
+        out = wrapped.filter_by_scope(self._mixed(), wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"])
+        self.assertEqual([i["key"] for i in out], ["S1", "S2", "S3", "S4", "S5"])
+
+    def test_matching_ignores_case_and_extra_spaces_but_is_otherwise_exact(self):
+        issues = [sf_issue("A", "dots-salesforce  smb"), sf_issue("B", " DOTS-Salesforce Resellers "),
+                  sf_issue("C", "DOTS-Salesforce Reseller"),      # not the same squad
+                  sf_issue("D", "DOTS-Salesforce"),               # prefix only
+                  sf_issue("E", "Salesforce SMB")]                # other tribe
+        out = wrapped.filter_by_scope(issues, wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"])
+        self.assertEqual([i["key"] for i in out], ["A", "B"])
+
+    def test_unknown_scope_is_an_error_not_a_silent_all(self):
+        with self.assertRaises(ValueError):
+            wrapped.filter_by_scope(self._mixed(), "Salesforse", fx.ACC["get_squad"])
+        with self.assertRaises(ValueError):
+            wrapped.scope_squads(None)
+
+    def test_empty_input(self):
+        self.assertEqual(wrapped.filter_by_scope(None, wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"]), [])
+        self.assertEqual(wrapped.filter_by_scope([], wrapped.SCOPE_ALL, fx.ACC["get_squad"]), [])
+
+    def test_scope_report_all_teams_has_nothing_to_report(self):
+        self.assertIsNone(wrapped.scope_report(self._mixed(), wrapped.SCOPE_ALL, fx.ACC["get_squad"]))
+
+    def test_scope_report_lists_found_missing_and_near_misses(self):
+        issues = self._mixed()[:3] + [sf_issue("X", "DOTS-Salesforce Reseller"),   # a renamed squad
+                                      sf_issue("Y", "DOTS-Alpha")]
+        rep = wrapped.scope_report(issues, wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"])
+        self.assertEqual(rep["found"], [{"name": "DOTS-Salesforce SMB", "count": 1},
+                                        {"name": "DOTS-Salesforce Corporate", "count": 1},
+                                        {"name": "DOTS-Salesforce Platform", "count": 1}])
+        self.assertEqual(rep["missing"], ["DOTS-Salesforce Resellers"])
+        self.assertEqual(rep["near_misses"], ["DOTS-Salesforce Reseller"])   # "DOTS-Alpha" is unrelated
+
+    def test_scope_report_clean_when_everything_lines_up(self):
+        rep = wrapped.scope_report(self._mixed(), wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"])
+        self.assertEqual(rep["missing"], [])
+        self.assertEqual(rep["near_misses"], [])
+        self.assertEqual(sum(f["count"] for f in rep["found"]), 5)
+
+    def test_stats_only_cover_the_scoped_tickets(self):
+        scoped = wrapped.filter_by_scope(self._mixed(), wrapped.SCOPE_SALESFORCE, fx.ACC["get_squad"])
+        stats = wrapped.compute_wrapped(scoped, 2025, fx.ACC, today=fx.TODAY, scope=wrapped.SCOPE_SALESFORCE)
+        self.assertEqual(stats["total"], 5)
+        self.assertEqual(stats["scope"], "Salesforce")
+        self.assertEqual([s["name"] for s in stats["squads"]],
+                         ["DOTS-Salesforce SMB", "DOTS-Salesforce Corporate",
+                          "DOTS-Salesforce Platform", "DOTS-Salesforce Resellers"])
+        self.assertEqual(stats["squads"][0]["count"], 2)
+        self.assertNotIn("Unknown", [s["name"] for s in stats["squads"]])
+
+    def test_scope_defaults_to_none(self):
+        self.assertIsNone(compute(fx.sample_issues())["scope"])
+
+    def test_intro_names_the_scope_only_when_there_is_one(self):
+        plain = wrapped.card_intro(compute(fx.sample_issues()))
+        self.assertNotIn("Salesforce", plain)
+        self.assertIn("CX Tech N2 · Wellhub</div>", plain)
+        stats = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY, scope="Salesforce")
+        self.assertIn("CX Tech N2 · Wellhub · Salesforce</div>", wrapped.card_intro(stats))
+
+    def test_empty_card_says_which_scope_was_empty(self):
+        stats = wrapped.compute_wrapped([], 2025, fx.ACC, today=fx.TODAY, scope="Salesforce")
+        html_ = wrapped.card_empty(stats)
+        self.assertIn("No Salesforce tickets were created in this year", html_)
+        self.assertIn("Check the squad names in Jira", html_)
+        plain = wrapped.card_empty(wrapped.compute_wrapped([], 2025, fx.ACC, today=fx.TODAY))
+        self.assertIn("No tickets were created in this year.", plain)
+        self.assertNotIn("squad names", plain)
+
+    def test_scope_label_is_escaped(self):
+        stats = wrapped.compute_wrapped(fx.sample_issues(), fx.YEAR, fx.ACC, today=fx.TODAY, scope="<b>x</b>")
+        self.assertNotIn("<b>x</b>", wrapped.card_intro(stats))

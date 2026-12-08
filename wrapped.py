@@ -22,7 +22,8 @@ Public API:
     present_css() -> str                                # extra CSS for presentation mode
     KEYS_JS                                             # keyboard/clicker handler script
     render_story(stats, palette=None, on_close=None, state_key="wrapped_idx")
-                                                        # Streamlit UI: card + Back/Present/Close/Next
+                                                        # Streamlit UI: card + Back/Present/Close/Next + PowerPoint export
+    pptx_file_name(stats) -> str                        # download name of the PowerPoint export (see wrapped_pptx.py)
 
 `acc` is a dict (or any object) exposing these callables, taken from app.py:
     is_retained(issue) -> bool       is_done(issue) -> bool
@@ -33,6 +34,8 @@ Public API:
 """
 
 import html
+import logging
+import re
 import statistics
 import zlib
 from datetime import date
@@ -79,6 +82,69 @@ IGNORED_PEOPLE = ("Infra SVC Salesforce Dispatcher",)
 # fewer than max(5, 0.1%) tickets (so names stay private) and boilerplate seen in more
 # than 40% of tickets. Add anything else that is just noise, e.g. WORD_BLOCKLIST = ("fwd", "urgent").
 WORD_BLOCKLIST = ()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scope: the whole team, or only the tickets that arrive in one group of squads
+# ─────────────────────────────────────────────────────────────────────────────
+SCOPE_ALL = "All teams"
+SCOPE_SALESFORCE = "Salesforce"
+SCOPES = (SCOPE_ALL, SCOPE_SALESFORCE)
+
+# Squad (customfield_15420) values that make up the Salesforce scope. Matching ignores
+# case and extra whitespace but is otherwise exact, so a squad that is renamed in Jira
+# silently drops out: scope_report() lists the ones it could not find, and the app
+# shows that when the story opens.
+SALESFORCE_SQUADS = (
+    "DOTS-Salesforce SMB",
+    "DOTS-Salesforce Corporate",
+    "DOTS-Salesforce Platform",
+    "DOTS-Salesforce Resellers",
+)
+_SCOPE_SQUADS = {SCOPE_ALL: None, SCOPE_SALESFORCE: SALESFORCE_SQUADS}
+
+
+def scope_squads(scope):
+    """The squads a scope covers, or None for "everything". Unknown scope -> ValueError."""
+    try:
+        return _SCOPE_SQUADS[scope]
+    except (KeyError, TypeError):
+        raise ValueError(f"Unknown Wrapped scope: {scope!r}") from None
+
+
+def filter_by_scope(issues, scope, get_squad):
+    """Only the issues whose squad belongs to `scope` (all of them for "All teams")."""
+    squads = scope_squads(scope)
+    if squads is None:
+        return list(issues or [])
+    wanted = {_norm_name(n) for n in squads}
+    return [i for i in issues or [] if _norm_name(get_squad(i)) in wanted]
+
+
+def scope_report(issues, scope, get_squad):
+    """How a scope lined up with the data, or None for "All teams".
+
+    {"found": [{"name", "count"}], "missing": [name, ...], "near_misses": [name, ...]}
+    `missing` are configured squads with no ticket in `issues`; `near_misses` are squad
+    names in `issues` that look related (they contain the scope's name) but are NOT in
+    the scope, which is how a renamed squad shows up.
+    """
+    squads = scope_squads(scope)
+    if squads is None:
+        return None
+    counts, shown = {}, {}
+    for i in issues or []:
+        name = get_squad(i)
+        key = _norm_name(name)
+        counts[key] = counts.get(key, 0) + 1
+        shown.setdefault(key, " ".join(str(name).split()))
+    wanted = {_norm_name(n) for n in squads}
+    return {
+        "found": [{"name": n, "count": counts[_norm_name(n)]} for n in squads if _norm_name(n) in counts],
+        "missing": [n for n in squads if _norm_name(n) not in counts],
+        "near_misses": sorted(shown[k] for k in counts
+                              if k not in wanted and _norm_name(scope) in k),
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,7 +247,7 @@ def _top_known(pairs):
     return {"name": name, "count": count}
 
 
-def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
+def compute_wrapped(issues, year, acc, today=None, resolved_until=None, scope=None):
     """Compute every card's numbers for tickets *created in* `year`.
 
     `today` (a date) only decides whether the year is still in progress; it
@@ -195,6 +261,9 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     the ticket were still open then, so both years' medians cover tickets resolved
     by the same point of their year. Nothing else changes; None (the default) means
     "no cutoff".
+
+    `scope` is only a label (e.g. "Salesforce") stored in the stats for the cards to
+    show; the caller narrows `issues` with filter_by_scope() before calling this.
     """
     today = today or date.today()
     is_retained   = _acc_fn(acc, "is_retained")
@@ -351,6 +420,7 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
 
     return {
         "year": year,
+        "scope": scope,
         "partial": partial,
         "months_elapsed": months_elapsed,
         "total": total,
@@ -596,13 +666,14 @@ def _shell(stats, card_id, eyebrow, inner, p, extra_style=""):
 def card_intro(stats, palette=None):
     p = _pal(palette)
     year = _esc(stats["year"])
+    audience = "CX Tech N2 · Wellhub" + (f" · {_esc(stats['scope'])}" if stats.get("scope") else "")
     sub = (f"{_num(stats['total'])} tickets handled {_span(stats)} {year}. Let's look back."
            if stats["total"] else f"Let's look back at {year}.")
     inner = (
         f'<div class="wr-emoji">🎁</div>'
         f'<div class="wr-hero wr-hero-text">Your {year}<br>N2 Wrapped</div>'
         f'<div class="wr-sub">{sub}</div>'
-        f'<div class="wr-sub wr-dim">CX Tech N2 · Wellhub</div>'
+        f'<div class="wr-sub wr-dim">{audience}</div>'
     )
     return _shell(stats, "intro", "Welcome", inner, p)
 
@@ -1000,11 +1071,15 @@ def card_recap(stats, palette=None):
 def card_empty(stats, palette=None):
     """Friendly fallback shown instead of the story when the year has no tickets."""
     p = _pal(palette)
+    if stats.get("scope"):
+        empty_text = (f'No {_esc(stats["scope"])} tickets were created in this year. '
+                      'Check the squad names in Jira, or try another year from the sidebar.')
+    else:
+        empty_text = 'No tickets were created in this year. Try another year from the sidebar.'
     inner = (
         '<div class="wr-emoji">🌱</div>'
         f'<div class="wr-hero wr-hero-text wr-hero-md">Nothing to wrap for {_esc(stats["year"])} yet</div>'
-        '<div class="wr-sub">No tickets were created in this year. '
-        'Try another year from the sidebar.</div>'
+        f'<div class="wr-sub">{empty_text}</div>'
     )
     return (
         f'<div class="wr-card" data-card="0" style="background:linear-gradient(145deg,'
@@ -1351,14 +1426,58 @@ def present_css():
 HINT_HTML = '<div class="wr-hint">← → / Space to navigate · Esc to exit</div>'
 
 
-def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True):
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+PPTX_CACHE_KEY = "wrapped_pptx"     # session_state: {"key": (year, scope, cards), "data": bytes | None}
+PPTX_HELP = ("Open it in Google Slides: upload to Drive, then Open with Google Slides "
+             "(or Slides > File > Import slides).")
+
+
+def pptx_file_name(stats):
+    """N2_Wrapped_<year>.pptx, or N2_Wrapped_<year>_<scope>.pptx (scope as lowercase a-z, 0-9, _)."""
+    scope = re.sub(r"[^a-z0-9]+", "_", str(stats.get("scope") or "").lower()).strip("_")
+    return f"N2_Wrapped_{stats['year']}" + (f"_{scope}" if scope else "") + ".pptx"
+
+
+def _export_controls(st, stats, palette):
+    """"Export PowerPoint" download button, built lazily and cached for the story.
+
+    The deck is built the first time it is shown and kept in session_state under
+    (year, scope, number of cards), so Next/Back reruns do not rebuild it; app.py pops the
+    entry when the story is opened again. A failure (also cached, so it is not retried on
+    every click) only replaces the button with a short note: the story itself keeps working.
+    """
+    key = (stats.get("year"), stats.get("scope"), card_count(stats))
+    entry = st.session_state.get(PPTX_CACHE_KEY)
+    if not entry or entry.get("key") != key:
+        try:
+            import wrapped_pptx
+            entry = {"key": key, "data": wrapped_pptx.build_wrapped_pptx(stats, palette)}
+        except Exception as exc:
+            # Only the exception type is logged: its message could carry ticket text.
+            logging.getLogger(__name__).warning("PowerPoint export failed: %s", type(exc).__name__)
+            entry = {"key": key, "data": None}
+        st.session_state[PPTX_CACHE_KEY] = entry
+    if not entry["data"]:
+        st.caption("PowerPoint export is unavailable right now.")
+        return
+    # A second row, so the Back/Present/Close/Next row stays as it is; centred under it.
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        st.download_button("📥 Export PowerPoint", data=entry["data"], file_name=pptx_file_name(stats),
+                           mime=PPTX_MIME, key="wrapped_export", use_container_width=True)
+        st.caption(PPTX_HELP)
+
+
+def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True,
+                 export=True):
     """Draw the current card plus Back / Present / Close / Next controls.
 
     The 0-based card index lives in st.session_state[state_key]; presentation
     mode in st.session_state["wrapped_present"]. `on_close` is called (as a
     button callback, before the rerun) when Close is pressed, which also leaves
     presentation mode. When the year has no tickets, a friendly empty card and
-    only Close are shown.
+    only Close are shown. Outside presentation mode (and with `export`) a second
+    row offers the story as a PowerPoint download (see _export_controls).
     """
     import streamlit as st
 
@@ -1412,6 +1531,9 @@ def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", ke
     with nxt:
         st.button("Next →", key="wrapped_next", on_click=_go, args=(1,),
                   disabled=idx == last, type="primary", use_container_width=True)
+
+    if export and not present:
+        _export_controls(st, stats, palette)
 
     if keyboard:
         try:
