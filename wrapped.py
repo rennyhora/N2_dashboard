@@ -82,6 +82,69 @@ WORD_BLOCKLIST = ()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Scope: the whole team, or only the tickets that arrive in one group of squads
+# ─────────────────────────────────────────────────────────────────────────────
+SCOPE_ALL = "All teams"
+SCOPE_SALESFORCE = "Salesforce"
+SCOPES = (SCOPE_ALL, SCOPE_SALESFORCE)
+
+# Squad (customfield_15420) values that make up the Salesforce scope. Matching ignores
+# case and extra whitespace but is otherwise exact, so a squad that is renamed in Jira
+# silently drops out: scope_report() lists the ones it could not find, and the app
+# shows that when the story opens.
+SALESFORCE_SQUADS = (
+    "DOTS-Salesforce SMB",
+    "DOTS-Salesforce Corporate",
+    "DOTS-Salesforce Platform",
+    "DOTS-Salesforce Resellers",
+)
+_SCOPE_SQUADS = {SCOPE_ALL: None, SCOPE_SALESFORCE: SALESFORCE_SQUADS}
+
+
+def scope_squads(scope):
+    """The squads a scope covers, or None for "everything". Unknown scope -> ValueError."""
+    try:
+        return _SCOPE_SQUADS[scope]
+    except (KeyError, TypeError):
+        raise ValueError(f"Unknown Wrapped scope: {scope!r}") from None
+
+
+def filter_by_scope(issues, scope, get_squad):
+    """Only the issues whose squad belongs to `scope` (all of them for "All teams")."""
+    squads = scope_squads(scope)
+    if squads is None:
+        return list(issues or [])
+    wanted = {_norm_name(n) for n in squads}
+    return [i for i in issues or [] if _norm_name(get_squad(i)) in wanted]
+
+
+def scope_report(issues, scope, get_squad):
+    """How a scope lined up with the data, or None for "All teams".
+
+    {"found": [{"name", "count"}], "missing": [name, ...], "near_misses": [name, ...]}
+    `missing` are configured squads with no ticket in `issues`; `near_misses` are squad
+    names in `issues` that look related (they contain the scope's name) but are NOT in
+    the scope, which is how a renamed squad shows up.
+    """
+    squads = scope_squads(scope)
+    if squads is None:
+        return None
+    counts, shown = {}, {}
+    for i in issues or []:
+        name = get_squad(i)
+        key = _norm_name(name)
+        counts[key] = counts.get(key, 0) + 1
+        shown.setdefault(key, " ".join(str(name).split()))
+    wanted = {_norm_name(n) for n in squads}
+    return {
+        "found": [{"name": n, "count": counts[_norm_name(n)]} for n in squads if _norm_name(n) in counts],
+        "missing": [n for n in squads if _norm_name(n) not in counts],
+        "near_misses": sorted(shown[k] for k in counts
+                              if k not in wanted and _norm_name(scope) in k),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Stats computation (pure)
 # ─────────────────────────────────────────────────────────────────────────────
 def _acc_fn(acc, name):
@@ -181,7 +244,7 @@ def _top_known(pairs):
     return {"name": name, "count": count}
 
 
-def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
+def compute_wrapped(issues, year, acc, today=None, resolved_until=None, scope=None):
     """Compute every card's numbers for tickets *created in* `year`.
 
     `today` (a date) only decides whether the year is still in progress; it
@@ -195,6 +258,9 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
     the ticket were still open then, so both years' medians cover tickets resolved
     by the same point of their year. Nothing else changes; None (the default) means
     "no cutoff".
+
+    `scope` is only a label (e.g. "Salesforce") stored in the stats for the cards to
+    show; the caller narrows `issues` with filter_by_scope() before calling this.
     """
     today = today or date.today()
     is_retained   = _acc_fn(acc, "is_retained")
@@ -351,6 +417,7 @@ def compute_wrapped(issues, year, acc, today=None, resolved_until=None):
 
     return {
         "year": year,
+        "scope": scope,
         "partial": partial,
         "months_elapsed": months_elapsed,
         "total": total,
@@ -596,13 +663,14 @@ def _shell(stats, card_id, eyebrow, inner, p, extra_style=""):
 def card_intro(stats, palette=None):
     p = _pal(palette)
     year = _esc(stats["year"])
+    audience = "CX Tech N2 · Wellhub" + (f" · {_esc(stats['scope'])}" if stats.get("scope") else "")
     sub = (f"{_num(stats['total'])} tickets handled {_span(stats)} {year}. Let's look back."
            if stats["total"] else f"Let's look back at {year}.")
     inner = (
         f'<div class="wr-emoji">🎁</div>'
         f'<div class="wr-hero wr-hero-text">Your {year}<br>N2 Wrapped</div>'
         f'<div class="wr-sub">{sub}</div>'
-        f'<div class="wr-sub wr-dim">CX Tech N2 · Wellhub</div>'
+        f'<div class="wr-sub wr-dim">{audience}</div>'
     )
     return _shell(stats, "intro", "Welcome", inner, p)
 
@@ -1000,11 +1068,15 @@ def card_recap(stats, palette=None):
 def card_empty(stats, palette=None):
     """Friendly fallback shown instead of the story when the year has no tickets."""
     p = _pal(palette)
+    if stats.get("scope"):
+        empty_text = (f'No {_esc(stats["scope"])} tickets were created in this year. '
+                      'Check the squad names in Jira, or try another year from the sidebar.')
+    else:
+        empty_text = 'No tickets were created in this year. Try another year from the sidebar.'
     inner = (
         '<div class="wr-emoji">🌱</div>'
         f'<div class="wr-hero wr-hero-text wr-hero-md">Nothing to wrap for {_esc(stats["year"])} yet</div>'
-        '<div class="wr-sub">No tickets were created in this year. '
-        'Try another year from the sidebar.</div>'
+        f'<div class="wr-sub">{empty_text}</div>'
     )
     return (
         f'<div class="wr-card" data-card="0" style="background:linear-gradient(145deg,'

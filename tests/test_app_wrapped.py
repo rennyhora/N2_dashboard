@@ -281,6 +281,81 @@ class AppWrappedTests(unittest.TestCase):
         self.assertTrue(any(f'created >= "{this_year - 2}-01-01"' in q
                             and f'created <= "{this_year - 2}-12-31 23:59"' in q for q in self.jql))
 
+    SF_SQUADS = ("DOTS-Salesforce SMB", "DOTS-Salesforce Corporate",
+                 "DOTS-Salesforce Platform", "DOTS-Salesforce Resellers")
+
+    def _scoped_story(self, scope, issues, prior=None):
+        """Open this year's story with the given scope (the stub answers last year's query with `prior`)."""
+        self._post(issues=issues, prior=prior)
+        at = self._app().run()
+        at.radio(key="wrapped_scope_sel").set_value(scope)
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def _issues(self, year, squads, prefix="T"):
+        """One ticket per squad name, created in `year`."""
+        return [fx.issue(f"{prefix}{n}", f"{year}-03-{n + 1:02d}T09:00:00.000+0000", squad=s)
+                for n, s in enumerate(squads)]
+
+    def _sf_and_other_issues(self):
+        return self._issues(datetime.today().year, self.SF_SQUADS + ("DOTS-Alpha", "Growth-Beta"))
+
+    def test_scope_selector_defaults_to_all_teams(self):
+        self._post()
+        at = self._app().run()
+        self.assertEqual(at.radio(key="wrapped_scope_sel").value, "All teams")
+        self.assertEqual(list(at.radio(key="wrapped_scope_sel").options), ["All teams", "Salesforce"])
+
+    def test_all_teams_scope_counts_every_squad(self):
+        at = self._scoped_story("All teams", self._sf_and_other_issues())
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(stats["total"], 6)
+        self.assertIsNone(stats["scope"])
+
+    def test_salesforce_scope_counts_only_the_four_squads(self):
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues())
+        stats = at.session_state["wrapped_stats"]
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual(stats["scope"], "Salesforce")
+        self.assertEqual(sorted(s["name"] for s in stats["squads"]), sorted(self.SF_SQUADS))
+        self.assertEqual(len(at.toast), 0)          # all four squads found, nothing to warn about
+
+    def test_prior_year_comparison_uses_the_same_scope(self):
+        year = datetime.today().year
+        prior = (self._issues(year - 1, self.SF_SQUADS[:2], prefix="P")      # 2 Salesforce tickets last year
+                 + self._issues(year - 1, ("DOTS-Alpha",) * 6, prefix="Q"))  # 6 from elsewhere
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues(), prior=prior)
+        yoy = at.session_state["wrapped_stats"]["yoy"]
+        self.assertEqual((yoy["volume"]["cur"], yoy["volume"]["prev"]), (4, 2))   # not 4 vs 8
+        at.button(key="wrapped_close").click().run()
+        at.radio(key="wrapped_scope_sel").set_value("All teams")
+        at.button(key="wrapped_open_btn").click().run()
+        yoy = at.session_state["wrapped_stats"]["yoy"]
+        self.assertEqual((yoy["volume"]["cur"], yoy["volume"]["prev"]), (6, 8))
+
+    def test_scope_choice_applies_on_next_open_not_mid_story(self):
+        at = self._scoped_story("Salesforce", self._sf_and_other_issues())
+        at.radio(key="wrapped_scope_sel").set_value("All teams")
+        at.run()
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 4)     # story unchanged
+        at.button(key="wrapped_close").click().run()
+        at.button(key="wrapped_open_btn").click().run()
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 6)
+
+    def test_missing_salesforce_squad_and_renamed_squad_are_flagged(self):
+        issues = self._issues(datetime.today().year, ("DOTS-Salesforce SMB", "DOTS-Salesforce Reseller"))
+        at = self._scoped_story("Salesforce", issues)
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 1)
+        toasts = " ".join(t.value for t in at.toast)
+        self.assertIn("DOTS-Salesforce Corporate", toasts)       # no tickets for it
+        self.assertIn("DOTS-Salesforce Reseller", toasts)        # left out, looks renamed
+
+    def test_salesforce_scope_with_no_matching_tickets_shows_the_empty_card(self):
+        at = self._scoped_story("Salesforce", self._issues(datetime.today().year, ("DOTS-Alpha",)))
+        self.assertEqual(at.session_state["wrapped_stats"]["total"], 0)
+        self.assertTrue(any("No Salesforce tickets were created" in m.value for m in at.markdown))
+
     def test_fetch_error_shows_error_and_close_button(self):
         self._post(error=requests.HTTPError("boom"))
         at = self._app()

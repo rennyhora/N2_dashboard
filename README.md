@@ -154,7 +154,17 @@ The two people cards are defined as follows:
   say how many automation tickets were excluded.
 
 - **Open it:** in the sidebar, pick a year (the current year or one of the two
-  before it) under **Year Wrapped** and click **🎁 Open Wrapped**.
+  before it) under **Year Wrapped**, pick a **Scope**, and click **🎁 Open Wrapped**.
+- **Scope:** **All teams** (the default) covers every squad. **Salesforce** keeps only the
+  tickets whose squad is one of `DOTS-Salesforce SMB`, `DOTS-Salesforce Corporate`,
+  `DOTS-Salesforce Platform` or `DOTS-Salesforce Resellers` (the list is
+  `SALESFORCE_SQUADS` in `wrapped.py`). The choice applies when you click Open, applies to
+  every card including last year's comparison, and the intro shows it. Squad names are
+  matched exactly (ignoring case and extra spaces), so a squad that is renamed in Jira
+  drops out of the numbers; when that happens (a Salesforce squad with no tickets, or a
+  squad that has "Salesforce" in its name but is not in the list) the story opens with a
+  warning that names it. Everything else (the Salesforce Dispatcher exclusion, the word
+  cloud filters, the definitions above) works the same on the narrowed tickets.
 - **Navigate:** **Next →** / **← Back** buttons (keyboard keys also work, see below), and **✕ Close** to return to the dashboard.
 - **Present mode:** click **🖥️ Present** under the card to hide the sidebar and
   Streamlit chrome and scale the card to fill the screen, up to ~1560px wide (for a projector). Leave
@@ -181,7 +191,7 @@ The two people cards are defined as follows:
   words).
 - **Data:** it loads its own full calendar year from Jira (Jan 1 → today for the
   current year, so wording is "so far"), independent of the sidebar date range
-  and filters, plus the same dates one year earlier for the comparison card. It always covers all squads and teams.
+  and filters, plus the same dates one year earlier for the comparison card. It always starts from all squads and teams; the Scope then narrows them.
 - **Code:** `wrapped.py` holds the stats computation and card rendering (no
   dependency on `app.py`); `app.py` only wires the sidebar entry and story mode.
 
