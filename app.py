@@ -490,6 +490,7 @@ def open_wrapped():
     st.session_state.wrapped_idx   = 0
     st.session_state.wrapped_present = False      # every new story starts non-present
     st.session_state.pop("wrapped_stats", None)   # re-fetch / recompute on every open
+    st.session_state.pop("wrapped_pptx", None)    # the PowerPoint export is rebuilt for the new story
 
 def close_wrapped():
     st.session_state.wrapped_open = False

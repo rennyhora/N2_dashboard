@@ -22,7 +22,8 @@ Public API:
     present_css() -> str                                # extra CSS for presentation mode
     KEYS_JS                                             # keyboard/clicker handler script
     render_story(stats, palette=None, on_close=None, state_key="wrapped_idx")
-                                                        # Streamlit UI: card + Back/Present/Close/Next
+                                                        # Streamlit UI: card + Back/Present/Close/Next + PowerPoint export
+    pptx_file_name(stats) -> str                        # download name of the PowerPoint export (see wrapped_pptx.py)
 
 `acc` is a dict (or any object) exposing these callables, taken from app.py:
     is_retained(issue) -> bool       is_done(issue) -> bool
@@ -33,6 +34,8 @@ Public API:
 """
 
 import html
+import logging
+import re
 import statistics
 import zlib
 from datetime import date
@@ -1423,14 +1426,58 @@ def present_css():
 HINT_HTML = '<div class="wr-hint">← → / Space to navigate · Esc to exit</div>'
 
 
-def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True):
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+PPTX_CACHE_KEY = "wrapped_pptx"     # session_state: {"key": (year, scope, cards), "data": bytes | None}
+PPTX_HELP = ("Open it in Google Slides: upload to Drive, then Open with Google Slides "
+             "(or Slides > File > Import slides).")
+
+
+def pptx_file_name(stats):
+    """N2_Wrapped_<year>.pptx, or N2_Wrapped_<year>_<scope>.pptx (scope as lowercase a-z, 0-9, _)."""
+    scope = re.sub(r"[^a-z0-9]+", "_", str(stats.get("scope") or "").lower()).strip("_")
+    return f"N2_Wrapped_{stats['year']}" + (f"_{scope}" if scope else "") + ".pptx"
+
+
+def _export_controls(st, stats, palette):
+    """"Export PowerPoint" download button, built lazily and cached for the story.
+
+    The deck is built the first time it is shown and kept in session_state under
+    (year, scope, number of cards), so Next/Back reruns do not rebuild it; app.py pops the
+    entry when the story is opened again. A failure (also cached, so it is not retried on
+    every click) only replaces the button with a short note: the story itself keeps working.
+    """
+    key = (stats.get("year"), stats.get("scope"), card_count(stats))
+    entry = st.session_state.get(PPTX_CACHE_KEY)
+    if not entry or entry.get("key") != key:
+        try:
+            import wrapped_pptx
+            entry = {"key": key, "data": wrapped_pptx.build_wrapped_pptx(stats, palette)}
+        except Exception as exc:
+            # Only the exception type is logged: its message could carry ticket text.
+            logging.getLogger(__name__).warning("PowerPoint export failed: %s", type(exc).__name__)
+            entry = {"key": key, "data": None}
+        st.session_state[PPTX_CACHE_KEY] = entry
+    if not entry["data"]:
+        st.caption("PowerPoint export is unavailable right now.")
+        return
+    # A second row, so the Back/Present/Close/Next row stays as it is; centred under it.
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        st.download_button("📥 Export PowerPoint", data=entry["data"], file_name=pptx_file_name(stats),
+                           mime=PPTX_MIME, key="wrapped_export", use_container_width=True)
+        st.caption(PPTX_HELP)
+
+
+def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", keyboard=True,
+                 export=True):
     """Draw the current card plus Back / Present / Close / Next controls.
 
     The 0-based card index lives in st.session_state[state_key]; presentation
     mode in st.session_state["wrapped_present"]. `on_close` is called (as a
     button callback, before the rerun) when Close is pressed, which also leaves
     presentation mode. When the year has no tickets, a friendly empty card and
-    only Close are shown.
+    only Close are shown. Outside presentation mode (and with `export`) a second
+    row offers the story as a PowerPoint download (see _export_controls).
     """
     import streamlit as st
 
@@ -1484,6 +1531,9 @@ def render_story(stats, palette=None, on_close=None, state_key="wrapped_idx", ke
     with nxt:
         st.button("Next →", key="wrapped_next", on_click=_go, args=(1,),
                   disabled=idx == last, type="primary", use_container_width=True)
+
+    if export and not present:
+        _export_controls(st, stats, palette)
 
     if keyboard:
         try:
